@@ -261,6 +261,8 @@ pub fn schema_key(path: &str) -> &str {
 pub enum AccessMode {
     Guarded,
     Full,
+    /// Observe only: every write, revert or elevation is refused.
+    ReadOnly,
 }
 
 impl AccessMode {
@@ -268,6 +270,7 @@ impl AccessMode {
         match self {
             AccessMode::Guarded => "guarded",
             AccessMode::Full => "full",
+            AccessMode::ReadOnly => "read-only",
         }
     }
 
@@ -275,6 +278,7 @@ impl AccessMode {
         match value {
             "guarded" => Some(AccessMode::Guarded),
             "full" => Some(AccessMode::Full),
+            "read-only" | "readonly" => Some(AccessMode::ReadOnly),
             _ => None,
         }
     }

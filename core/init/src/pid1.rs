@@ -612,7 +612,22 @@ fn mount_immutable_root_and_overlay(
         upper.display(),
         work.display()
     );
-    match ops.mount("overlay", &config.sysroot_mount, "overlay", 0, Some(&opts)) {
+    let mut overlay_result = ops.mount("overlay", &config.sysroot_mount, "overlay", 0, Some(&opts));
+    if overlay_result.is_err() {
+        // overlayfs is a loadable module on many distro kernels. If the image
+        // ships it, load it and try once more.
+        let module = Path::new("/lib/modules/overlay.ko");
+        let insmod = Path::new("/bin/insmod");
+        if module.exists() && insmod.exists() {
+            let module_str = module.to_string_lossy().to_string();
+            if matches!(ops.run_command(insmod, &[&module_str], &[]), Ok(0)) {
+                ops.log("loaded overlay kernel module");
+                overlay_result =
+                    ops.mount("overlay", &config.sysroot_mount, "overlay", 0, Some(&opts));
+            }
+        }
+    }
+    match overlay_result {
         Ok(()) => {
             ops.log(&format!(
                 "mounted immutable rootfs (ro) + writable overlay at {}",

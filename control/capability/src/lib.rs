@@ -531,6 +531,20 @@ impl Policy {
         }
 
         let sandbox = required_sandbox(action, resource);
+        let read_only = mode == AccessMode::ReadOnly;
+        // Read-only may look and may run commands, but commands are pinned to
+        // the `inspect` sandbox where the kernel blocks every write.
+        if read_only && !matches!(action, ActionClass::StateRead | ActionClass::ShellExec) {
+            return Authorization::deny(
+                SandboxClass::Inspect,
+                format!("read-only mode refuses {} on {resource}", action.as_str()),
+            );
+        }
+        let sandbox = if read_only {
+            SandboxClass::Inspect
+        } else {
+            sandbox
+        };
         match self.find_grant(&effective, action, resource, now) {
             Some(grant) => {
                 if grant.requires_approval && mode == AccessMode::Guarded {
@@ -743,6 +757,12 @@ impl Authorizer for Policy {
         if operations.is_empty() {
             return Authorization::allow(SandboxClass::Inspect);
         }
+        if mode == AccessMode::ReadOnly {
+            return Authorization::deny(
+                SandboxClass::Inspect,
+                "read-only mode refuses all state changes",
+            );
+        }
 
         let mut sandbox = SandboxClass::Inspect;
         let mut requires_approval = false;
@@ -804,6 +824,9 @@ impl Authorizer for Policy {
             Err(error) => return Authorization::deny(SandboxClass::Inspect, error.to_string()),
         };
         let effective = principal.effective().clone();
+        if mode == AccessMode::ReadOnly {
+            return Authorization::deny(SandboxClass::Inspect, "read-only mode refuses reverts");
+        }
         let target = match Principal::parse(target_principal) {
             Ok(target) => target,
             Err(error) => return Authorization::deny(SandboxClass::Inspect, error.to_string()),

@@ -109,6 +109,10 @@ fn run_agent(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let principal = effective_principal(&global.principal);
     let full = !global.mode_explicit || global.mode == AccessMode::Full;
+    if global.mode_explicit {
+        // The agent's tool server (`agentd mcp serve`) inherits this.
+        std::env::set_var("TIAKI_MODE", global.mode.as_str());
+    }
     let server = ensure_server(home, &principal)?;
     ensure_mcp(home, &server, &principal)?;
 

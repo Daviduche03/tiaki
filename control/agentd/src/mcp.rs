@@ -51,8 +51,14 @@ pub(crate) fn serve(
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("workspace"));
     std::fs::create_dir_all(&workspace)?;
+    let env_mode = std::env::var("TIAKI_MODE")
+        .ok()
+        .and_then(|value| AccessMode::parse(&value));
     let mode = if global.mode_explicit {
         global.mode
+    } else if let Some(mode) = env_mode {
+        // Set by `agentd agent` so the agent's tool server inherits the mode.
+        mode
     } else {
         // An agent is not a prisoner. Full access unless a human says guarded.
         AccessMode::Full
@@ -319,6 +325,9 @@ impl Server<'_> {
     }
 
     fn ui_act(&mut self, arguments: &Json) -> Json {
+        if self.mode == AccessMode::ReadOnly {
+            return text_error("ui.act is refused in read-only mode".to_string());
+        }
         let node = string_arg(arguments, "node");
         let action_name = string_arg(arguments, "action");
         let value = string_arg(arguments, "value");
@@ -502,9 +511,14 @@ impl Server<'_> {
     }
 
     fn terminal_exec(&mut self, arguments: &Json) -> Json {
-        let profile = string_arg(arguments, "profile")
+        let mut profile = string_arg(arguments, "profile")
             .and_then(|p| SandboxProfile::parse(&p))
             .unwrap_or(SandboxProfile::UserWrite);
+        if self.mode == AccessMode::ReadOnly {
+            // Read-only: whatever the agent asked for, the kernel sandbox
+            // blocks every write.
+            profile = SandboxProfile::Inspect;
+        }
         if profile != SandboxProfile::Inspect {
             if let Err(error) = self.require_full("terminal.exec") {
                 return text_error(error);
@@ -570,6 +584,9 @@ impl Server<'_> {
     }
 
     fn session_begin(&mut self, arguments: &Json) -> Json {
+        if let Err(error) = self.require_full("session.begin") {
+            return text_error(error);
+        }
         if let Some(active) = &self.session {
             return text_error(format!(
                 "session '{}' is already active; commit or revert it first",
@@ -668,7 +685,8 @@ impl Server<'_> {
             Ok(())
         } else {
             Err(format!(
-                "{tool} is refused in guarded mode; start the server with --mode full to allow it"
+                "{tool} is refused in {} mode; start the server with --mode full to allow it",
+                self.mode.as_str()
             ))
         }
     }
@@ -918,5 +936,68 @@ mod tests {
         assert!(!workspace.join("escape.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_mode_reads_but_never_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tiaki-mcp-readonly-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("app.conf"), "version=1\n").unwrap();
+
+        let mut engine = open_ledger(&dir).expect("ledger");
+        let global = Global {
+            principal: "agent:test@user:ada".into(),
+            mode: AccessMode::ReadOnly,
+            mode_explicit: true,
+            isolated_ledger: false,
+        };
+        let mut server = Server {
+            global: &global,
+            engine: &mut engine,
+            app: SimulatedApp::checkout(),
+            workspace: workspace.clone(),
+            home: dir.clone(),
+            mode: AccessMode::ReadOnly,
+            session: None,
+        };
+        let is_error = |json: &Json| json.as_object().unwrap().get("isError").cloned();
+
+        // Writes and sessions are refused.
+        let write = server.fs_write(&object(vec![
+            ("path", Json::String("app.conf".into())),
+            ("content", Json::String("version=2\n".into())),
+        ]));
+        assert_eq!(is_error(&write), Some(Json::Bool(true)));
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("app.conf")).unwrap(),
+            "version=1\n"
+        );
+        let begin = server.session_begin(&object(vec![]));
+        assert_eq!(is_error(&begin), Some(Json::Bool(true)));
+
+        // A shell command asking for a write profile is pinned to inspect:
+        // reads work, the kernel blocks the write.
+        let ok = server.terminal_exec(&object(vec![
+            ("command", Json::String("cat app.conf".into())),
+            ("profile", Json::String("user-write".into())),
+        ]));
+        assert_eq!(is_error(&ok), Some(Json::Bool(false)));
+        let _ = server.terminal_exec(&object(vec![
+            (
+                "command",
+                Json::String("sh -c 'echo hacked > app.conf'".into()),
+            ),
+            ("profile", Json::String("user-write".into())),
+        ]));
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("app.conf")).unwrap(),
+            "version=1\n"
+        );
     }
 }

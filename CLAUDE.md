@@ -359,3 +359,9 @@ See [docs/runbooks/local-linux-setup.md](file:///Users/eric/tiaki/docs/runbooks/
 
 
 
+
+### Stabilization Pass: Read-Only Mode, Simpler CLI, Overlay Boot (`feat/kernel-sandbox-fs-txn`)
+- **`--mode read-only` (`AccessMode::ReadOnly`):** `control/transaction` adds the mode; `control/capability` refuses every state write/revert/service/plugin/generation action and allows only `state.read` plus `shell.exec` pinned to the `inspect` sandbox. In `agentd mcp serve`, `fs.write`, `ui.act` and `session.begin` are refused and `terminal.exec` is forced into `inspect` whatever profile the agent asks for (kernel seccomp blocks writes). `agentd sandbox run` also forces `inspect`. `agentd agent` exports `TIAKI_MODE` so the agent's MCP tool server inherits the mode, and never passes `--auto`.
+- **Simpler CLI:** `agentd` help is regrouped into Core (`agent`, `mcp`, `sandbox`, `log`/`verify`, `revert`, `update`) and Advanced/experimental. New `agentd update [<image-dir>|stage|boot|commit|rollback|verify|list]` is a friendly front for `agentd generation` (old names still work). Help text now distinguishes the reboot-snapshot `session` command from MCP `session.begin/commit/revert`.
+- **Overlay boot fix:** `image/build/build-image.sh` bundles `overlay.ko` (`--overlay-module` / `TIAKI_OVERLAY_MODULE` / auto-detect from `vmlinuz-<ver>`; `.zst`/`.xz` decompressed) plus busybox `insmod`; `core/init/src/pid1.rs` loads it and retries the overlay mount when the first attempt fails.
+- **Verification:** new test `mcp::tests::read_only_mode_reads_but_never_writes`; live proof: `agentd --mode read-only sandbox run --profile user-write -- sh -c 'echo x > /tmp/f'` fails with kernel `Permission denied`.

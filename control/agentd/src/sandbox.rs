@@ -17,7 +17,7 @@ use agentic_sandbox::{
     ShellRequest,
 };
 use agentic_transaction::{
-    create_snapshot, detect_backend, diff_snapshot, rollback_snapshot, SandboxClass,
+    create_snapshot, detect_backend, diff_snapshot, rollback_snapshot, AccessMode, SandboxClass,
 };
 
 pub(crate) fn sandbox(
@@ -162,7 +162,11 @@ fn run_sandboxed(
         std::process::exit(2);
     }
 
-    let profile = profile_override.unwrap_or_else(|| SandboxProfile::from(authorization.sandbox));
+    let mut profile =
+        profile_override.unwrap_or_else(|| SandboxProfile::from(authorization.sandbox));
+    if global.mode == AccessMode::ReadOnly {
+        profile = SandboxProfile::Inspect;
+    }
     let request = ShellRequest {
         principal: global.principal.clone(),
         profile,
