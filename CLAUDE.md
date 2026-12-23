@@ -354,7 +354,8 @@ See [docs/runbooks/local-linux-setup.md](file:///Users/eric/tiaki/docs/runbooks/
 - **`agentd` CLI Wiring (`control/agentd`):**
   - Added `agentd sandbox run [--profile <p>] [--workdir <dir>] [--network] -- <cmd>` with automatic pre-command directory snapshot, SHA-256 diff, auto-rollback on non-zero exit, and ledger attribution.
   - Expanded `agentd sandbox probe` to report namespaces, seccomp, Landlock, CoW filesystem backend, and principal UID/GID boundary; added global `--isolated-ledger` flag.
-- **Verification:** Passed `make ci` and live end-to-end kernel proofs (blocked `inspect` write with kernel `Permission denied`, auto-rolled back failing `user-write` directory mutation, and verified isolated `user:ada` ledger).
+  - Wired `agentd mcp serve` (`control/agentd/src/mcp.rs`) so `terminal.exec` runs inside `exec_isolated` kernel sandboxing and added `session.begin`, `session.commit`, and `session.revert` MCP tools to group multi-step agent edits into a single atomic filesystem snapshot/undo unit.
+- **Verification:** Passed `make ci` and live end-to-end kernel proofs (blocked `inspect` write with kernel `Permission denied`, auto-rolled back failing `user-write` directory mutation, reverted 5 grouped MCP changes atomically in one `session.revert`, and verified isolated `user:ada` ledger).
 
 
 
