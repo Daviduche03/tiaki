@@ -313,5 +313,17 @@ See [docs/runbooks/local-linux-setup.md](file:///Users/eric/tiaki/docs/runbooks/
   - **Unified Token Foundation (`tokens.css`)**: Single source of truth for color, type, spacing, and radius. Dock magnification and overlay entrances driven by damped spring physics (`motion.rs`). Live running indicators and real hardware introspection across Settings and the status bar.
   - Live remote screenshot verification captured at [final_step_16.png](file:///Users/eric/.gemini/antigravity/brain/792b9d32-0497-43e5-be96-7e56ab4c1e8f/browser_evidence/63dfb91c-a640-4f35-a5dd-44a1980950b5/final_step_16.png).
 
+### Core OS Work Remaining (documented)
+- **Remaining-work gap analysis (`docs/core-os-remaining-work.md`):** Documents the six items separating the current control-plane/container prototype from a bootable OS, each with current state, remaining checklist, and acceptance criteria:
+  1. Bootable image, real PID 1 & verified recovery core (`image/build|sign|update|rescue`, `core/init`, `LinuxKexec` hardware validation).
+  2. Real kernel sandboxing (namespaces/Landlock/seccomp) & filesystem CoW transactions, multi-user boundaries.
+  3. Compositor-level trusted-input marking & live approval UI / device keys.
+  4. Real plugin execution & supervision, Ed25519 verification (only `sha256:` digests today), plugin-supplied validators.
+  5. Real local inference backend (`llama.cpp`/`vLLM` adapter replacing `SimulatedBackend`), hardware scheduling & KV-cache zeroing.
+  6. Compositor session continuity & AT-SPI/vision fallbacks for third-party apps.
+- **Priority:** Items 1–2 first (bootable image + real PID 1 rollback; namespace/Landlock/CoW sandboxing), then 3; items 4–6 build on them.
+- Linked from `docs/README.md`. Verified against source: `LinuxKexec` gating (`core/boot/src/lib.rs`), `SimulatedBackend` (`control/inference/src/simulated.rs`), `sha256:`-only plugin signatures (`control/plugin-host/src/signature.rs`), empty `image/{build,sign,update,rescue}` dirs.
+- Note: pre-existing uncommitted `desktop/wm/Cargo.toml` change pointing ShojiWM at absolute `/shojiwm/...` paths was reverted before commit — that path exists neither on dev machines nor CI and would break the build.
+
 
 
