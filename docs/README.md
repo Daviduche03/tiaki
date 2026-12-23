@@ -5,6 +5,7 @@
 - [Specs](specs/) — per-subsystem contracts
 - [Runbooks](runbooks/) — operational and execution runbooks
   - [Local Linux & Zorin OS Setup](runbooks/local-linux-setup.md) — running native or nested on Linux bare metal
+- [Core OS Work Remaining](core-os-remaining-work.md) — the six gaps between the control-plane prototype and a bootable OS
 
 ## ADRs
 
