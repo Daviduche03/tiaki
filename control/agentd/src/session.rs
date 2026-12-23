@@ -10,7 +10,9 @@ use crate::ui::effective_principal;
 use crate::{flag_value, now_nanos, now_secs, Global, Ledger};
 use agentic_capability::Principal;
 use agentic_core_boot::{
-    boot_generation, BootContext, BootHealth, BootImage, HealthProbe, SimulatedKexec,
+    boot_generation, boot_signed_generation, BootContext, BootHealth, BootImage, HealthProbe,
+    ImageManifest, Kexec, LinuxKexec, MeasuredBootLog, SignedBootChain, SimulatedKexec,
+    MANIFEST_FILENAME,
 };
 use agentic_core_init::{SessionSnapshot, SessionStore};
 use agentic_core_log::{Impact, Status, Summary};
@@ -282,10 +284,38 @@ pub(crate) fn generation_command(
     match command {
         "list" | "history" => generation_list(home)?,
         "status" => generation_status(home)?,
+        "verify" => {
+            let Some(dir) = args.get(2) else {
+                return Err("usage: agentd generation verify <dir> --key <pubkey>".into());
+            };
+            let Some(key) = flag_value(args, "--key") else {
+                return Err("usage: agentd generation verify <dir> --key <pubkey>".into());
+            };
+            let chain = SignedBootChain::from_key_file(Path::new(key))?;
+            let manifest = chain.verify_image(Path::new(dir))?;
+            println!(
+                "verified {} image '{}' ({}, key_id={})",
+                manifest.kind.as_str(),
+                manifest.label,
+                manifest.payload_digest,
+                manifest.key_id.as_deref().unwrap_or("unknown")
+            );
+        }
         "stage" => {
             let Some(dir) = args.get(2) else {
-                return Err("usage: agentd generation stage <dir> [--label <text>]".into());
+                return Err(
+                    "usage: agentd generation stage <dir> [--label <text>] [--key <pubkey>]".into(),
+                );
             };
+            if let Some(key) = flag_value(args, "--key") {
+                let chain = SignedBootChain::from_key_file(Path::new(key))?;
+                let manifest = chain.verify_image(Path::new(dir))?;
+                println!(
+                    "  signature verified ({}, key_id={})",
+                    manifest.kind.as_str(),
+                    manifest.key_id.as_deref().unwrap_or("unknown")
+                );
+            }
             let label = flag_value(args, "--label").unwrap_or("staged");
             let id = stage_generation(engine, global, home, Path::new(dir), label)?;
             println!("staged {id}");
@@ -293,11 +323,21 @@ pub(crate) fn generation_command(
         "update" => generation_update(engine, global, home, args)?,
         "boot" => {
             let fail = args.iter().any(|arg| arg == "--fail");
+            let use_kexec = args.iter().any(|arg| arg == "--kexec");
+            let key = flag_value(args, "--key").map(PathBuf::from);
             let downtime = flag_value(args, "--downtime-ms")
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(180);
             capture_session(engine, global, home)?;
-            boot_once(engine, global, home, fail, downtime)?;
+            boot_once(
+                engine,
+                global,
+                home,
+                fail,
+                downtime,
+                use_kexec,
+                key.as_deref(),
+            )?;
         }
         "commit" => {
             authorize_generation(engine, global, "system/generations/commit")?;
@@ -344,13 +384,27 @@ pub(crate) fn generation_update(
     args: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some(dir) = args.get(2) else {
-        return Err("usage: agentd generation update <dir> [--fail]".into());
+        return Err(
+            "usage: agentd generation update <dir> [--fail] [--kexec] [--key <pubkey>]".into(),
+        );
     };
     let label = flag_value(args, "--label").unwrap_or("update");
     let fail = args.iter().any(|arg| arg == "--fail");
+    let use_kexec = args.iter().any(|arg| arg == "--kexec");
+    let key = flag_value(args, "--key").map(PathBuf::from);
     let downtime = flag_value(args, "--downtime-ms")
         .and_then(|value| value.parse().ok())
         .unwrap_or(180);
+
+    if let Some(key_path) = &key {
+        let chain = SignedBootChain::from_key_file(key_path)?;
+        let manifest = chain.verify_image(Path::new(dir))?;
+        println!(
+            "  signature verified ({}, key_id={})",
+            manifest.kind.as_str(),
+            manifest.key_id.as_deref().unwrap_or("unknown")
+        );
+    }
 
     let snapshot = capture_session(engine, global, home)?;
     println!("session captured: {}", snapshot.summary());
@@ -361,7 +415,15 @@ pub(crate) fn generation_update(
     table.save(table_path(home))?;
 
     println!("candidate {id} staged; rebooting");
-    boot_once(engine, global, home, fail, downtime)?;
+    boot_once(
+        engine,
+        global,
+        home,
+        fail,
+        downtime,
+        use_kexec,
+        key.as_deref(),
+    )?;
     Ok(())
 }
 
@@ -371,6 +433,8 @@ pub(crate) fn boot_once(
     home: &Path,
     fail: bool,
     downtime_ms: u64,
+    use_kexec: bool,
+    trusted_key: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut table = GenerationTable::load(table_path(home))?;
     let target = table
@@ -385,9 +449,39 @@ pub(crate) fn boot_once(
             attempt,
         } => {
             let image_root = generations_root(home).join(&target.image);
-            let image = BootImage::new(&target.id, &image_root);
-            let mut kexec = SimulatedKexec::new().with_delay(downtime_ms);
-            let timing = match boot_generation(&mut kexec, &image, &target.digest) {
+            let image = if image_root.join(MANIFEST_FILENAME).exists() {
+                match ImageManifest::load(&image_root) {
+                    Ok(manifest) => BootImage::from_manifest(&target.id, &image_root, &manifest),
+                    Err(_) => BootImage::new(&target.id, &image_root),
+                }
+            } else {
+                BootImage::new(&target.id, &image_root)
+            };
+            let mut sim_kexec = SimulatedKexec::new().with_delay(downtime_ms);
+            let mut linux_kexec = LinuxKexec::new();
+            let kexec_backend: &mut dyn Kexec = if use_kexec {
+                &mut linux_kexec
+            } else {
+                &mut sim_kexec
+            };
+            let boot_result = if let Some(key_path) = trusted_key {
+                let mut measured = MeasuredBootLog::probe();
+                let res = SignedBootChain::from_key_file(key_path).and_then(|chain| {
+                    boot_signed_generation(
+                        kexec_backend,
+                        &image,
+                        &target.digest,
+                        &chain,
+                        &mut measured,
+                    )
+                    .map(|(_, timing)| timing)
+                });
+                let _ = measured.save(&generations_root(home).join("measured-boot.json"));
+                res
+            } else {
+                boot_generation(kexec_backend, &image, &target.digest)
+            };
+            let timing = match boot_result {
                 Ok(timing) => timing,
                 Err(error) => {
                     let reason = format!("boot failed: {error}");

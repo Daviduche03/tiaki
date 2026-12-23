@@ -110,9 +110,12 @@ pub(crate) fn print_generation_usage() {
     println!();
     println!("  list");
     println!("  status");
-    println!("  stage <dir> [--label <text>]");
-    println!("  update <dir> [--fail] [--label <text>] [--downtime-ms N]");
-    println!("  boot [--fail] [--downtime-ms N]");
+    println!("  verify <dir> --key <pubkey>");
+    println!("  stage <dir> [--label <text>] [--key <pubkey>]");
+    println!(
+        "  update <dir> [--fail] [--label <text>] [--downtime-ms N] [--kexec] [--key <pubkey>]"
+    );
+    println!("  boot [--fail] [--downtime-ms N] [--kexec] [--key <pubkey>]");
     println!("  commit");
     println!("  rollback");
 }

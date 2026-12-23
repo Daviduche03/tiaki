@@ -15,35 +15,58 @@ control-plane prototype inside Docker into an operating system.
 
 ---
 
-## 1. Bootable Image, PID 1 & Verified Recovery Core
+## 1. Bootable Image, PID 1 & Verified Recovery Core *(implemented — bare-metal UEFI/Secure Boot polish remains)*
 
-Right now Tiaki runs as a dev container on Sway rather than a bootable OS, and
-the image pipeline directories are still empty placeholders
-([image/README.md](../image/README.md) describes the planned layout;
-`image/build/`, `image/sign/`, `image/update/`, and `image/rescue/` contain no
-build logic yet).
+The reproducible image pipeline, Ed25519 verified boot chain, real Linux PID 1
+(`tiaki-init`), offline signed rescue image, and QEMU end-to-end boot
+verification are now implemented:
 
-- **Reproducible image pipeline (`image/build/`):** Build a minimal immutable
-  Linux rootfs + kernel + initramfs with the Tiaki control plane baked in.
-- **Actual PID 1 & initramfs (`core/init`):** [`core/init/src/lib.rs`](../core/init/src/lib.rs)
-  currently handles session-snapshot JSON data, not a real init process. It
-  still needs the boot sequence that mounts the immutable root read-only,
-  mounts the writable state overlay, launches `agentd`, runs boot health
-  checks, and triggers automatic watchdog rollback on failure.
-- **Signing & verified boot (`image/sign/`, `core/boot`):** Bootloader
-  integration, signed images, TPM/measured boot, and a signed offline rescue
-  image (`image/rescue/`).
-- **Real `kexec` invisible reboot (`image/update/`, `core/boot`):**
-  `LinuxKexec` exists in [`core/boot/src/lib.rs`](../core/boot/src/lib.rs)
-  behind `TIAKI_ALLOW_KEXEC=1` (otherwise `SimulatedKexec` runs); it needs
-  hardware validation and real window/process handoff beyond replaying config
-  snapshots. See [generations spec](specs/generations.md) and
-  [ADR 0009](adr/0009-invisible-reboot.md).
-
-**Done when:** a signed image boots from bare metal (or a VM) to the Tiaki
-desktop with no host OS underneath, a failed health check rolls back to
-last-good automatically, and the rescue image can recover a machine with no
-bootable generation.
+- **Reproducible image pipeline (`image/build/`):**
+  - [`image/build/build-image.sh`](../image/build/build-image.sh) builds a
+    reproducible OS generation (`kernel`, gzip-compressed `initrd` with
+    `tiaki-init` as `/init` + `agentd` + `busybox`, and immutable
+    `rootfs.squashfs` pinned to `SOURCE_DATE_EPOCH`).
+  - [`image/build/grub.cfg.in`](../image/build/grub.cfg.in) provides the GRUB
+    template for active generation and offline rescue entries.
+  - [`image/build/qemu-boot.sh`](../image/build/qemu-boot.sh) boots images in
+    QEMU and includes `--smoke-test` verifying signed OS boot, automatic
+    watchdog rollback, and offline rescue boot.
+- **Actual PID 1 & initramfs (`core/init`):**
+  - [`core/init/src/pid1.rs`](../core/init/src/pid1.rs) and the
+    [`tiaki-init`](../core/init/src/bin/tiaki-init.rs) binary implement the
+    real Linux PID 1 boot sequence: mounting `/proc`, `/sys`, `/dev`, `/run`,
+    `/tmp`; mounting the persistent state partition (`tiaki.state=`);
+    persisting watchdog boot attempts before candidate execution; verifying
+    generation digests and Ed25519 signatures; mounting immutable
+    `rootfs.squashfs` read-only + writable `overlayfs`; running `agentd verify`
+    and session health probes; committing healthy candidates or rolling back
+    automatically on failure; and reaping zombies.
+- **Signing, measured boot & offline rescue (`image/sign/`, `image/rescue/`, `core/boot`):**
+  - [`core/boot/src/ed25519.rs`](../core/boot/src/ed25519.rs) implements
+    zero-dependency RFC 8032 Ed25519 verification + SHA-512 + OpenSSL SPKI PEM
+    parsing.
+  - [`core/boot/src/manifest.rs`](../core/boot/src/manifest.rs) implements
+    signed `ImageManifest` (`manifest.json` / `manifest.sig`) and
+    `SignedBootChain`.
+  - [`core/boot/src/tpm.rs`](../core/boot/src/tpm.rs) implements measured boot
+    PCR extension (`MeasuredBootLog`) with hardware TPM detection.
+  - [`image/sign/keygen.sh`](../image/sign/keygen.sh),
+    [`image/sign/sign-image.sh`](../image/sign/sign-image.sh), and
+    [`image/sign/verify-image.sh`](../image/sign/verify-image.sh) generate keys,
+    sign manifests with Ed25519, and verify them with `tiaki-init`.
+  - [`image/rescue/build-rescue.sh`](../image/rescue/build-rescue.sh) and
+    [`image/rescue/rescue-shell.sh`](../image/rescue/rescue-shell.sh) produce a
+    standalone signed offline rescue image (zero network, zero model).
+- **Real `kexec` invisible reboot (`image/update/`, `core/boot`, `agentd`):**
+  - [`LinuxKexec`](../core/boot/src/lib.rs) supports `kexec_file_load` (`-s`)
+    and preflight checks (`/proc/sys/kernel/kexec_load_disabled`), wired into
+    `agentd generation boot/update --kexec --key <pub>` and
+    [`image/update/stage-and-update.sh`](../image/update/stage-and-update.sh).
+  - **Still remaining for bare metal:** UEFI Secure Boot enrollment (MOK/shim),
+    direct hardware TPM2 `TPM2_PCR_Extend` ioctls, live desktop compositor
+    startup inside the full rootfs image, and bare-metal `kexec` hardware
+    validation. See [generations spec](specs/generations.md) and
+    [ADR 0009](adr/0009-invisible-reboot.md).
 
 ## 2. Real Kernel Sandboxing & Filesystem Transactions
 

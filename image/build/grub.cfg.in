@@ -1,0 +1,13 @@
+# Tiaki OS GRUB bootloader configuration template (A/B generations + Offline Rescue).
+set default=0
+set timeout=3
+
+menuentry "Tiaki OS (Active Generation)" {
+    linux /boot/kernel console=tty0 console=ttyS0 tiaki.state=LABEL=TIAKI_STATE quiet
+    initrd /boot/initrd
+}
+
+menuentry "Tiaki OS (Offline Rescue Console)" {
+    linux /boot/rescue-kernel console=tty0 console=ttyS0 tiaki.state=LABEL=TIAKI_STATE tiaki.rescue=1
+    initrd /boot/rescue-initrd
+}

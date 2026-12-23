@@ -1,16 +1,28 @@
-.PHONY: help ci dev desktop clean check fmt test clippy payload
+.PHONY: help ci dev desktop clean check fmt test clippy payload image-build image-rescue qemu-smoke
 
 help:
 	@echo "Tiaki — dev targets"
-	@echo "  make check    cargo check --workspace"
-	@echo "  make test     cargo test --workspace (178 tests)"
-	@echo "  make fmt      cargo fmt --all"
-	@echo "  make clippy   cargo clippy --workspace --all-targets -- -D warnings"
-	@echo "  make ci       check + fmt --check + clippy + test (what CI runs)"
-	@echo "  make dev      ./scripts/dev (prereq check + cargo check)"
-	@echo "  make payload  stage bare-metal payload/ (needs Docker)"
-	@echo "  make desktop  build+run the Tiaki desktop (Docker, VNC :5900)"
-	@echo "  make clean    rm -rf target/ payload/"
+	@echo "  make check       cargo check --workspace"
+	@echo "  make test        cargo test --workspace"
+	@echo "  make fmt         cargo fmt --all"
+	@echo "  make clippy      cargo clippy --workspace --all-targets -- -D warnings"
+	@echo "  make ci          check + fmt --check + clippy + test (what CI runs)"
+	@echo "  make dev         ./scripts/dev (prereq check + cargo check)"
+	@echo "  make payload     stage bare-metal payload/ (needs Docker)"
+	@echo "  make desktop     build+run the Tiaki desktop (Docker, VNC :5900)"
+	@echo "  make image-build build a bootable Tiaki OS image (kernel + initrd + squashfs)"
+	@echo "  make image-rescue build an offline Tiaki rescue image"
+	@echo "  make qemu-smoke  end-to-end QEMU boot test (signed boot, rollback, rescue)"
+	@echo "  make clean       rm -rf target/ payload/"
+
+image-build:
+	./image/build/build-image.sh
+
+image-rescue:
+	./image/rescue/build-rescue.sh
+
+qemu-smoke:
+	./image/build/qemu-boot.sh --smoke-test
 
 ci:
 	cargo check --workspace

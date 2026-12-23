@@ -48,12 +48,15 @@ name = "agentic-core-boot"
 version = "0.0.0"
 dependencies = [
  "agentic-core-log",
+ "agentic-json",
 ]
 
 [[package]]
 name = "agentic-core-init"
 version = "0.0.0"
 dependencies = [
+ "agentic-core-boot",
+ "agentic-core-rollback",
  "agentic-json",
 ]
 

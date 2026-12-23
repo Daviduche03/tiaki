@@ -325,5 +325,23 @@ See [docs/runbooks/local-linux-setup.md](file:///Users/eric/tiaki/docs/runbooks/
 - Linked from `docs/README.md`. Verified against source: `LinuxKexec` gating (`core/boot/src/lib.rs`), `SimulatedBackend` (`control/inference/src/simulated.rs`), `sha256:`-only plugin signatures (`control/plugin-host/src/signature.rs`), empty `image/{build,sign,update,rescue}` dirs.
 - Note: pre-existing uncommitted `desktop/wm/Cargo.toml` change pointing ShojiWM at absolute `/shojiwm/...` paths was reverted before commit — that path exists neither on dev machines nor CI and would break the build.
 
+### Bootable Image, PID 1 & Verified Recovery Core (`feat/bootable-image-init`)
+- **Zero-Dependency Ed25519, Signed Manifests & Measured Boot (`core/boot`):**
+  - Added pure-Rust RFC 8032 Ed25519 verifier + SHA-512 + OpenSSL SPKI PEM parser in `core/boot/src/ed25519.rs` (verified against RFC 8032 §7.1 vectors 1–3 and OpenSSL 3 `pkeyutl -sign`).
+  - Added signed `ImageManifest` (`manifest.json` / `manifest.sig`), `payload_digest`, and `SignedBootChain` in `core/boot/src/manifest.rs`.
+  - Added `MeasuredBootLog` (TPM 2.0 PCR extend event log + hardware TPM detection) in `core/boot/src/tpm.rs`.
+  - Enhanced `LinuxKexec` in `core/boot/src/lib.rs` with `kexec_file_load` (`-s`), `/proc/sys/kernel/kexec_load_disabled` preflight checks, `BootImage::from_manifest`, and `boot_signed_generation`.
+- **Real Linux PID 1 (`core/init`):**
+  - Added `core/init/src/pid1.rs` and binary `core/init/src/bin/tiaki-init.rs` (`tiaki-init`): mounts `/proc`, `/sys`, `/dev`, `/run`, `/tmp`; mounts persistent ext4 state partition (`tiaki.state=`); persists watchdog boot attempts; verifies digests + Ed25519 signatures; mounts immutable `rootfs.squashfs` read-only (+ loop fallback) and writable `overlayfs`; runs `agentd verify` & session probes; commits healthy candidates or auto-rolls back to `last_good`; enters offline rescue console when requested or when no bootable generation exists.
+- **`agentd` Generation CLI (`control/agentd/src/session.rs`, `generation.rs`):**
+  - Added `agentd generation verify <dir> --key <pubkey>`, `--key <pubkey>` signature enforcement on `stage`/`update`/`boot`, and `--kexec` flag for `LinuxKexec`.
+- **Reproducible Image, Signing, Update & Rescue Pipeline (`image/`):**
+  - `image/sign/{keygen.sh,sign-image.sh,verify-image.sh}`
+  - `image/build/{build-image.sh,qemu-boot.sh,grub.cfg.in}`
+  - `image/rescue/{build-rescue.sh,rescue-shell.sh}`
+  - `image/update/stage-and-update.sh`
+  - Added `make image-build`, `make image-rescue`, and `make qemu-smoke` targets in `Makefile`.
+- **Verification:** Passed `make ci` (`cargo check`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`) and 3-scenario live QEMU Linux 6.8 boot test (`qemu-boot.sh --smoke-test`: signed OS boot + Ed25519 + `agentd verify` + commit, automatic watchdog rollback on `tiaki.fail_health=1`, and offline signed rescue image boot).
+
 
 
