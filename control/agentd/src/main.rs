@@ -54,16 +54,25 @@ pub(crate) struct Global {
     /// Whether `--mode` was given. Commands that default to full access (the
     /// MCP server) only honour guarded when the human asked for it.
     pub(crate) mode_explicit: bool,
+    /// When true, route this principal's state/log/snapshots to a private 0700
+    /// directory under `$TIAKI_HOME/principals/<owner>/`.
+    pub(crate) isolated_ledger: bool,
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<String> = env::args().skip(1).collect();
     let (global, args) = parse_global(&raw)?;
 
-    let home = env::var("TIAKI_HOME")
+    let base_home = env::var("TIAKI_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(".tiaki"));
-    std::fs::create_dir_all(&home)?;
+    let home = if global.isolated_ledger {
+        agentic_sandbox::PrincipalBoundary::resolve(&global.principal)
+            .ensure_ledger_dir(&base_home)?
+    } else {
+        std::fs::create_dir_all(&base_home)?;
+        base_home
+    };
 
     // Repair runs before the ledger opens: a corrupt chain fails `open`.
     if args.first().map(String::as_str) == Some("log") && args.iter().any(|arg| arg == "--repair") {
@@ -91,7 +100,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("grants") => print_grants(&engine),
         Some("grant") => grant(&mut engine, &global, &args)?,
         Some("revoke") => revoke(&mut engine, &global, &args)?,
-        Some("sandbox") => sandbox(&engine, &global, &args)?,
+        Some("sandbox") => sandbox(&mut engine, &global, &home, &args)?,
         Some("plugin") => plugin(&mut engine, &global, &home, &args)?,
         Some("ui") => ui(&mut engine, &global, &args)?,
         Some("inference") => inference(&mut engine, &global, &args)?,
@@ -156,6 +165,7 @@ fn parse_global(args: &[String]) -> Result<(Global, Vec<String>), Box<dyn std::e
             .unwrap_or_else(|| "user:local".to_string()),
         mode: AccessMode::Guarded,
         mode_explicit: false,
+        isolated_ledger: false,
     };
     let mut rest = Vec::new();
     let mut index = 0;
@@ -175,6 +185,10 @@ fn parse_global(args: &[String]) -> Result<(Global, Vec<String>), Box<dyn std::e
                     .ok_or_else(|| format!("unknown mode '{value}'; use guarded or full"))?;
                 global.mode_explicit = true;
                 index += 2;
+            }
+            "--isolated-ledger" => {
+                global.isolated_ledger = true;
+                index += 1;
             }
             other => {
                 rest.push(other.to_string());

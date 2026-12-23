@@ -8,12 +8,18 @@
 
 #![allow(dead_code)]
 
+pub mod fs_snapshot;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use agentic_core_log::{ActionLog, EntryInput, Impact, LogEntry, LogError, Status, Summary};
+pub use fs_snapshot::{
+    create_snapshot, detect_backend, diff_snapshot, hash_tree, rollback_snapshot, FsDiff,
+    FsSnapshot, SnapshotBackend,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {

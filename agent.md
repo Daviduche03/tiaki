@@ -298,6 +298,19 @@ See [docs/runbooks/local-linux-setup.md](file:///Users/eric/tiaki/docs/runbooks/
   - Added `make image-build`, `make image-rescue`, and `make qemu-smoke` targets in `Makefile`.
 - **Verification:** Passed `make ci` (`cargo check`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`) and 3-scenario live QEMU Linux 6.8 boot test (`qemu-boot.sh --smoke-test`: signed OS boot + Ed25519 + `agentd verify` + commit, automatic watchdog rollback on `tiaki.fail_health=1`, and offline signed rescue image boot).
 
+### Real Kernel Sandboxing & Filesystem Transactions (`feat/kernel-sandbox-fs-txn`)
+- **Pure-Rust Kernel Isolation (`control/sandbox`):**
+  - Added `control/sandbox/src/seccomp.rs`: x86_64/aarch64 seccomp-BPF filter blocking host-escape syscalls in all profiles and blocking all write/create/rename/unlink filesystem syscalls with `EACCES` in the `inspect` profile.
+  - Added `control/sandbox/src/landlock.rs`: pure-Rust Landlock LSM probe and path-based restriction when enabled in the host kernel.
+  - Added `control/sandbox/src/linux.rs`: `LinuxIsolationProvisioner`, `exec_isolated`, and `IsolationReport` enforcing unprivileged user + network namespaces (`CLONE_NEWUSER | CLONE_NEWNET`), `PR_SET_NO_NEW_PRIVS`, Landlock, seccomp-BPF, and POSIX `setrlimit` CPU/AS limits.
+  - Added `control/sandbox/src/multiuser.rs`: `PrincipalBoundary` resolving real `/etc/passwd` or isolated non-root UID/GID (`20000..=59999`) and private `0700` per-principal ledger directories (`$TIAKI_HOME/principals/<owner>/`).
+- **Real Filesystem CoW Snapshots (`control/transaction`):**
+  - Added `control/transaction/src/fs_snapshot.rs`: `create_snapshot` (`btrfs-cow`, `reflink-cow`, or `directory-copy`), SHA-256 `diff_snapshot`, and atomic `rollback_snapshot`.
+- **`agentd` CLI Wiring (`control/agentd`):**
+  - Added `agentd sandbox run [--profile <p>] [--workdir <dir>] [--network] -- <cmd>` with automatic pre-command directory snapshot, SHA-256 diff, auto-rollback on non-zero exit, and ledger attribution.
+  - Expanded `agentd sandbox probe` to report namespaces, seccomp, Landlock, CoW filesystem backend, and principal UID/GID boundary; added global `--isolated-ledger` flag.
+- **Verification:** Passed `make ci` and live end-to-end kernel proofs (blocked `inspect` write with kernel `Permission denied`, auto-rolled back failing `user-write` directory mutation, and verified isolated `user:ada` ledger).
+
 ---
 
 ## 7. Mandatory Protocol for Future Agent Turns
