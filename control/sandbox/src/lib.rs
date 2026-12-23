@@ -6,6 +6,10 @@
 #![allow(dead_code)]
 
 pub mod cgroup;
+pub mod landlock;
+pub mod linux;
+pub mod multiuser;
+pub mod seccomp;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,6 +20,10 @@ pub use cgroup::{
     root_from_env, weight_for_shares, CgroupProvisioner, CgroupReport, DEFAULT_ROOT, ROOT_ENV,
     SHARE_BASIS,
 };
+pub use landlock::{apply_landlock, probe_landlock, LandlockReport};
+pub use linux::{exec_isolated, ExecOutput, IsolationReport, LinuxIsolationProvisioner};
+pub use multiuser::PrincipalBoundary;
+pub use seccomp::{apply_seccomp, probe_seccomp, SeccompReport};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SandboxProfile {

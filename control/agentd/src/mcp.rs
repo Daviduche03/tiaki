@@ -21,15 +21,17 @@
 //! an explicit error instead of pretending to ask a human who is not there.
 
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agentic_core_log::{Impact, Status, Summary};
 use agentic_json::Json;
 use agentic_runtime_abi::{ActionKind, AppAction, AppBackend, SimulatedApp};
-use agentic_transaction::{AccessMode, SandboxClass};
+use agentic_sandbox::{exec_isolated, plan_shell, SandboxProfile, ShellRequest};
+use agentic_transaction::{
+    create_snapshot, diff_snapshot, rollback_snapshot, AccessMode, FsSnapshot, SandboxClass,
+};
 
 use crate::{now_nanos, Global, Ledger};
 
@@ -49,8 +51,14 @@ pub(crate) fn serve(
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("workspace"));
     std::fs::create_dir_all(&workspace)?;
+    let env_mode = std::env::var("TIAKI_MODE")
+        .ok()
+        .and_then(|value| AccessMode::parse(&value));
     let mode = if global.mode_explicit {
         global.mode
+    } else if let Some(mode) = env_mode {
+        // Set by `agentd agent` so the agent's tool server inherits the mode.
+        mode
     } else {
         // An agent is not a prisoner. Full access unless a human says guarded.
         AccessMode::Full
@@ -63,6 +71,7 @@ pub(crate) fn serve(
         workspace,
         home: home.to_path_buf(),
         mode,
+        session: None,
     };
 
     eprintln!(
@@ -100,6 +109,13 @@ pub(crate) fn serve(
     Ok(())
 }
 
+struct ActiveSession {
+    id: String,
+    intent: String,
+    snapshot: FsSnapshot,
+    steps: Vec<String>,
+}
+
 struct Server<'a> {
     global: &'a Global,
     engine: &'a mut Ledger,
@@ -107,6 +123,7 @@ struct Server<'a> {
     workspace: PathBuf,
     home: PathBuf,
     mode: AccessMode,
+    session: Option<ActiveSession>,
 }
 
 impl Server<'_> {
@@ -223,11 +240,19 @@ impl Server<'_> {
             ),
             tool(
                 "terminal.exec",
-                "Run a shell command in the workspace and return exit code, stdout, \
+                "Run a shell command in the workspace inside a Linux kernel sandbox \
+                 (namespaces + seccomp-BPF + Landlock) and return exit code, stdout, \
                  and stderr.",
                 schema(
                     vec![
                         ("command", string_schema("Command line, run with sh -c.")),
+                        (
+                            "profile",
+                            enum_schema(
+                                "Sandbox profile. Defaults to user-write.",
+                                &["inspect", "user-write", "system-write"],
+                            ),
+                        ),
                         (
                             "timeout_ms",
                             number_schema("Timeout in milliseconds. Default 120000."),
@@ -235,6 +260,31 @@ impl Server<'_> {
                     ],
                     vec!["command"],
                 ),
+            ),
+            tool(
+                "session.begin",
+                "Start a transaction session by snapshotting the workspace. All \
+                 subsequent fs.write and terminal.exec calls are grouped under this \
+                 session so they can be committed or undone together.",
+                schema(
+                    vec![(
+                        "intent",
+                        string_schema("Plain-English goal for this session."),
+                    )],
+                    vec![],
+                ),
+            ),
+            tool(
+                "session.commit",
+                "Commit the active session, computing the combined SHA-256 diff across \
+                 all changes and recording one summary entry on the ledger.",
+                schema(vec![], vec![]),
+            ),
+            tool(
+                "session.revert",
+                "Undo every change made during the active session by atomically \
+                 restoring the workspace back to its pre-session snapshot.",
+                schema(vec![], vec![]),
             ),
         ]
     }
@@ -256,6 +306,9 @@ impl Server<'_> {
             "fs.read" => self.fs_read(&arguments),
             "fs.write" => self.fs_write(&arguments),
             "terminal.exec" => self.terminal_exec(&arguments),
+            "session.begin" => self.session_begin(&arguments),
+            "session.commit" => self.session_commit(),
+            "session.revert" => self.session_revert(),
             other => text_error(format!("unknown tool '{other}'")),
         }
     }
@@ -272,6 +325,9 @@ impl Server<'_> {
     }
 
     fn ui_act(&mut self, arguments: &Json) -> Json {
+        if self.mode == AccessMode::ReadOnly {
+            return text_error("ui.act is refused in read-only mode".to_string());
+        }
         let node = string_arg(arguments, "node");
         let action_name = string_arg(arguments, "action");
         let value = string_arg(arguments, "value");
@@ -455,8 +511,18 @@ impl Server<'_> {
     }
 
     fn terminal_exec(&mut self, arguments: &Json) -> Json {
-        if let Err(error) = self.require_full("terminal.exec") {
-            return text_error(error);
+        let mut profile = string_arg(arguments, "profile")
+            .and_then(|p| SandboxProfile::parse(&p))
+            .unwrap_or(SandboxProfile::UserWrite);
+        if self.mode == AccessMode::ReadOnly {
+            // Read-only: whatever the agent asked for, the kernel sandbox
+            // blocks every write.
+            profile = SandboxProfile::Inspect;
+        }
+        if profile != SandboxProfile::Inspect {
+            if let Err(error) = self.require_full("terminal.exec") {
+                return text_error(error);
+            }
         }
         let Some(command) = string_arg(arguments, "command") else {
             return text_error("terminal.exec needs 'command'".to_string());
@@ -467,27 +533,142 @@ impl Server<'_> {
             .and_then(Json::as_f64)
             .map(|ms| Duration::from_millis(ms.max(1.0) as u64))
             .unwrap_or(DEFAULT_TIMEOUT);
-        match run_command(&command, &self.workspace, timeout) {
-            Ok(output) => {
-                let first = output.lines().next().unwrap_or("").to_string();
+
+        let request = ShellRequest {
+            principal: self.global.principal.clone(),
+            profile,
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), command.clone()],
+            network: false,
+            timeout_secs: timeout.as_secs().max(1),
+        };
+        let spec = plan_shell(&request);
+
+        match exec_isolated(&spec, Some(&self.workspace)) {
+            Ok(out) => {
+                let mut text = format!("exit {}\n", out.exit_code);
+                text.push_str(&out.stdout);
+                if !out.stderr.is_empty() {
+                    text.push_str("--- stderr ---\n");
+                    text.push_str(&out.stderr);
+                }
+                let first = out.stdout.lines().next().unwrap_or("").to_string();
+                let status = if out.exit_code == 0 {
+                    Status::Committed
+                } else {
+                    Status::Failed
+                };
                 self.record(
                     "terminal.exec",
-                    format!("Ran `{command}`: {first}"),
-                    SandboxClass::UserWrite,
-                    Status::Committed,
+                    format!(
+                        "Ran `{command}` in {} sandbox ({}): exit {} {first}",
+                        profile.as_str(),
+                        out.enforced.join("+"),
+                        out.exit_code
+                    ),
+                    SandboxClass::from(profile),
+                    status,
                 );
-                text_ok(output)
+                text_ok(text)
             }
             Err(error) => {
                 self.record(
                     "terminal.exec",
                     format!("Run `{command}` failed: {error}"),
-                    SandboxClass::UserWrite,
+                    SandboxClass::from(profile),
                     Status::Failed,
                 );
-                text_error(error)
+                text_error(error.to_string())
             }
         }
+    }
+
+    fn session_begin(&mut self, arguments: &Json) -> Json {
+        if let Err(error) = self.require_full("session.begin") {
+            return text_error(error);
+        }
+        if let Some(active) = &self.session {
+            return text_error(format!(
+                "session '{}' is already active; commit or revert it first",
+                active.id
+            ));
+        }
+        let intent = string_arg(arguments, "intent").unwrap_or_else(|| "Agent session".into());
+        let id = format!("ses_{:x}", now_nanos());
+        let snapshot = match create_snapshot(&self.workspace, &self.home.join("fs-snapshots"), &id)
+        {
+            Ok(snap) => snap,
+            Err(error) => return text_error(format!("could not snapshot workspace: {error}")),
+        };
+        let backend = snapshot.backend.as_str().to_string();
+        self.session = Some(ActiveSession {
+            id: id.clone(),
+            intent: intent.clone(),
+            snapshot,
+            steps: Vec::new(),
+        });
+        text_ok(format!(
+            "started session {id} ({backend} snapshot of {}): {intent}",
+            self.workspace.display()
+        ))
+    }
+
+    fn session_commit(&mut self) -> Json {
+        let Some(active) = self.session.take() else {
+            return text_error("no active session to commit");
+        };
+        let diff = match diff_snapshot(&active.snapshot) {
+            Ok(d) => d,
+            Err(error) => return text_error(format!("could not diff session: {error}")),
+        };
+        let summary = format!(
+            "Committed session {} ({}): {} step(s), {}.",
+            active.id,
+            active.intent,
+            active.steps.len(),
+            diff.summary()
+        );
+        let _ = self.engine.record(
+            &self.global.principal,
+            self.mode,
+            SandboxClass::UserWrite,
+            &active.id,
+            &active.intent,
+            Summary::new(summary.clone(), active.steps.join("\n"), "session", true),
+            Impact::none(),
+            Status::Committed,
+            vec!["session.commit".into()],
+        );
+        text_ok(summary)
+    }
+
+    fn session_revert(&mut self) -> Json {
+        let Some(active) = self.session.take() else {
+            return text_error("no active session to revert");
+        };
+        let diff = diff_snapshot(&active.snapshot).unwrap_or_default();
+        if let Err(error) = rollback_snapshot(&active.snapshot) {
+            return text_error(format!("could not revert session {}: {error}", active.id));
+        }
+        let summary = format!(
+            "Reverted session {} ({}): undid {} step(s) ({}).",
+            active.id,
+            active.intent,
+            active.steps.len(),
+            diff.summary()
+        );
+        let _ = self.engine.record(
+            &self.global.principal,
+            self.mode,
+            SandboxClass::UserWrite,
+            &format!("{}_revert", active.id),
+            &active.intent,
+            Summary::new(summary.clone(), active.steps.join("\n"), "session", true),
+            Impact::none(),
+            Status::Reverted,
+            vec!["session.revert".into()],
+        );
+        text_ok(summary)
     }
 
     fn resolve(&self, raw: String) -> PathBuf {
@@ -504,13 +685,19 @@ impl Server<'_> {
             Ok(())
         } else {
             Err(format!(
-                "{tool} is refused in guarded mode; start the server with --mode full to allow it"
+                "{tool} is refused in {} mode; start the server with --mode full to allow it",
+                self.mode.as_str()
             ))
         }
     }
 
     fn record(&mut self, tool: &str, summary: String, sandbox: SandboxClass, status: Status) {
-        let transaction_id = format!("mcp_{:x}", now_nanos());
+        let transaction_id = if let Some(active) = &mut self.session {
+            active.steps.push(format!("{tool}: {summary}"));
+            format!("{}_{:x}", active.id, now_nanos())
+        } else {
+            format!("mcp_{:x}", now_nanos())
+        };
         let _ = self.engine.record(
             &self.global.principal,
             self.mode,
@@ -523,60 +710,6 @@ impl Server<'_> {
             vec![format!("mcp.{tool}")],
         );
     }
-}
-
-fn run_command(command: &str, cwd: &Path, timeout: Duration) -> Result<String, String> {
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("cannot start command: {error}"))?;
-    let mut stdout = child.stdout.take().ok_or("no stdout pipe")?;
-    let mut stderr = child.stderr.take().ok_or("no stderr pipe")?;
-    let out_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stdout.read_to_end(&mut buffer);
-        buffer
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stderr.read_to_end(&mut buffer);
-        buffer
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => return Err(format!("wait failed: {error}")),
-        }
-    };
-    let out = out_reader.join().unwrap_or_default();
-    let err = err_reader.join().unwrap_or_default();
-
-    let mut text = String::new();
-    match status {
-        Some(status) => text.push_str(&format!("exit {}\n", status.code().unwrap_or(-1))),
-        None => text.push_str("timed out\n"),
-    }
-    text.push_str(&String::from_utf8_lossy(&out));
-    if !err.is_empty() {
-        text.push_str("--- stderr ---\n");
-        text.push_str(&String::from_utf8_lossy(&err));
-    }
-    Ok(text)
 }
 
 fn string_arg(arguments: &Json, key: &str) -> Option<String> {
@@ -704,4 +837,167 @@ fn object(fields: Vec<(&str, Json)>) -> Json {
             .map(|(key, value)| (key.to_string(), value))
             .collect::<BTreeMap<_, _>>(),
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::open_ledger;
+
+    #[test]
+    fn session_groups_five_changes_and_reverts_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "tiaki-mcp-session-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("app.conf"), "version=1\n").unwrap();
+
+        let mut engine = open_ledger(&dir).expect("ledger");
+        let global = Global {
+            principal: "agent:test@user:ada".into(),
+            mode: AccessMode::Full,
+            mode_explicit: true,
+            isolated_ledger: false,
+        };
+        let mut server = Server {
+            global: &global,
+            engine: &mut engine,
+            app: SimulatedApp::checkout(),
+            workspace: workspace.clone(),
+            home: dir.clone(),
+            mode: AccessMode::Full,
+            session: None,
+        };
+
+        // Start a session snapshot.
+        let begin = server.session_begin(&object(vec![(
+            "intent",
+            Json::String("Configure app across 5 steps".into()),
+        )]));
+        assert_eq!(
+            begin.as_object().unwrap().get("isError"),
+            Some(&Json::Bool(false))
+        );
+
+        // Make 5 separate changes: 3 fs.write + 2 sandboxed terminal.exec.
+        server.fs_write(&object(vec![
+            ("path", Json::String("app.conf".into())),
+            ("content", Json::String("version=2\n".into())),
+        ]));
+        server.fs_write(&object(vec![
+            ("path", Json::String("a.txt".into())),
+            ("content", Json::String("one".into())),
+        ]));
+        server.fs_write(&object(vec![
+            ("path", Json::String("b.txt".into())),
+            ("content", Json::String("two".into())),
+        ]));
+        server.terminal_exec(&object(vec![(
+            "command",
+            Json::String("echo three > c.txt".into()),
+        )]));
+        server.terminal_exec(&object(vec![(
+            "command",
+            Json::String("echo four > d.txt".into()),
+        )]));
+
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("app.conf")).unwrap(),
+            "version=2\n"
+        );
+        assert!(workspace.join("c.txt").exists());
+        assert!(workspace.join("d.txt").exists());
+        assert_eq!(server.session.as_ref().unwrap().steps.len(), 5);
+
+        // One session.revert undoes all 5 changes atomically.
+        let reverted = server.session_revert();
+        assert_eq!(
+            reverted.as_object().unwrap().get("isError"),
+            Some(&Json::Bool(false))
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("app.conf")).unwrap(),
+            "version=1\n"
+        );
+        assert!(!workspace.join("a.txt").exists());
+        assert!(!workspace.join("b.txt").exists());
+        assert!(!workspace.join("c.txt").exists());
+        assert!(!workspace.join("d.txt").exists());
+
+        // Inspect profile terminal.exec is blocked by the kernel from writing.
+        server.terminal_exec(&object(vec![
+            ("command", Json::String("echo pwned > escape.txt".into())),
+            ("profile", Json::String("inspect".into())),
+        ]));
+        assert!(!workspace.join("escape.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_mode_reads_but_never_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tiaki-mcp-readonly-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("app.conf"), "version=1\n").unwrap();
+
+        let mut engine = open_ledger(&dir).expect("ledger");
+        let global = Global {
+            principal: "agent:test@user:ada".into(),
+            mode: AccessMode::ReadOnly,
+            mode_explicit: true,
+            isolated_ledger: false,
+        };
+        let mut server = Server {
+            global: &global,
+            engine: &mut engine,
+            app: SimulatedApp::checkout(),
+            workspace: workspace.clone(),
+            home: dir.clone(),
+            mode: AccessMode::ReadOnly,
+            session: None,
+        };
+        let is_error = |json: &Json| json.as_object().unwrap().get("isError").cloned();
+
+        // Writes and sessions are refused.
+        let write = server.fs_write(&object(vec![
+            ("path", Json::String("app.conf".into())),
+            ("content", Json::String("version=2\n".into())),
+        ]));
+        assert_eq!(is_error(&write), Some(Json::Bool(true)));
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("app.conf")).unwrap(),
+            "version=1\n"
+        );
+        let begin = server.session_begin(&object(vec![]));
+        assert_eq!(is_error(&begin), Some(Json::Bool(true)));
+
+        // A shell command asking for a write profile is pinned to inspect:
+        // reads work, the kernel blocks the write.
+        let ok = server.terminal_exec(&object(vec![
+            ("command", Json::String("cat app.conf".into())),
+            ("profile", Json::String("user-write".into())),
+        ]));
+        assert_eq!(is_error(&ok), Some(Json::Bool(false)));
+        let _ = server.terminal_exec(&object(vec![
+            (
+                "command",
+                Json::String("sh -c 'echo hacked > app.conf'".into()),
+            ),
+            ("profile", Json::String("user-write".into())),
+        ]));
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("app.conf")).unwrap(),
+            "version=1\n"
+        );
+    }
 }

@@ -68,27 +68,41 @@ verification are now implemented:
     validation. See [generations spec](specs/generations.md) and
     [ADR 0009](adr/0009-invisible-reboot.md).
 
-## 2. Real Kernel Sandboxing & Filesystem Transactions
+## 2. Real Kernel Sandboxing & Filesystem Transactions *(implemented — PAM/login & btrfs-root polish remains)*
 
-Policy and capability checks work, and
-[`control/sandbox/src/cgroup.rs`](../control/sandbox/src/cgroup.rs) enforces
-real cgroup v2 CPU/memory/PID limits when delegated — but full sandbox
-isolation is not yet enforced by the kernel.
+Kernel-enforced sandboxing, directory-level filesystem snapshot transactions,
+and multi-user principal boundaries are now implemented:
 
-- **Linux isolation provisioner (`control/sandbox`):** Enforce the
-  `inspect`, `user-write`, `system-write`, and `privileged` profiles using
-  Linux namespaces (mount/pid/net/user), Landlock, and seccomp. See
-  [sandbox profiles spec](specs/sandbox-profiles.md).
-- **Real filesystem CoW snapshots (`control/transaction`):** Back system
-  mutations and the sandboxed shell tool (`terminal.exec`) with real
-  filesystem snapshots (e.g. overlayfs/btrfs) rather than only key-value
-  state files. See [transaction spec](specs/transaction.md).
-- **Multi-user OS boundaries:** Real UID/GID mapping, login/session
-  integration, and per-principal ledger files.
-
-**Done when:** an `inspect`-profile agent provably cannot write outside its
-grants even if it escapes the agentd policy check, and every system mutation
-can be rolled back at the filesystem level, not just in the state store.
+- **Linux isolation provisioner (`control/sandbox`):**
+  - [`control/sandbox/src/seccomp.rs`](../control/sandbox/src/seccomp.rs) —
+    zero-dependency Linux x86_64/aarch64 seccomp-BPF filter blocking host-escape
+    syscalls (`ptrace`, `mount`, `kexec_load`, `reboot`, `bpf`, kernel modules)
+    in all profiles and blocking all write/create/rename/unlink filesystem
+    syscalls with `EACCES` in the `inspect` profile.
+  - [`control/sandbox/src/landlock.rs`](../control/sandbox/src/landlock.rs) —
+    pure-Rust Landlock LSM probe and path restriction when supported by the
+    host kernel.
+  - [`control/sandbox/src/linux.rs`](../control/sandbox/src/linux.rs) —
+    `LinuxIsolationProvisioner` and `exec_isolated`, running commands inside
+    unprivileged user + network namespaces (`CLONE_NEWUSER | CLONE_NEWNET`),
+    `PR_SET_NO_NEW_PRIVS`, Landlock, seccomp-BPF, and POSIX `setrlimit` CPU/AS
+    limits.
+- **Real filesystem CoW snapshots (`control/transaction`):**
+  - [`control/transaction/src/fs_snapshot.rs`](../control/transaction/src/fs_snapshot.rs) —
+    auto-detects `btrfs-cow`, `reflink-cow` (`cp --reflink=auto`), or portable
+    `directory-copy` snapshots; computes exact SHA-256 `FsDiff` (`added`,
+    `modified`, `deleted`); and rolls back the entire directory on failure.
+  - Wired into `agentd sandbox run [--profile <p>] [--workdir <dir>]` with
+    automatic rollback on non-zero exit and full ledger attribution.
+- **Multi-user OS boundaries (`control/sandbox/src/multiuser.rs`, `agentd`):**
+  - `PrincipalBoundary` maps each principal to its real `/etc/passwd` UID/GID
+    or a deterministic non-root isolated UID/GID (`20000..=59999`) and a
+    private `0700` ledger directory under `$TIAKI_HOME/principals/<owner>/`,
+    exposed via `agentd --isolated-ledger` and `agentd sandbox probe`.
+  - **Still remaining for bare metal:** PAM/display-manager multi-user login
+    integration and full root-filesystem mount-namespace chroot/pivot_root
+    inside the booted OS image. See [sandbox profiles spec](specs/sandbox-profiles.md)
+    and [transaction spec](specs/transaction.md).
 
 ## 3. Compositor-Level Trusted Input & Approval UI
 

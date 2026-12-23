@@ -106,7 +106,7 @@ pub(crate) fn record_generation(
 }
 
 pub(crate) fn print_generation_usage() {
-    println!("agentd generation <command>");
+    println!("agentd update [<image-dir>] | agentd generation <command>");
     println!();
     println!("  list");
     println!("  status");

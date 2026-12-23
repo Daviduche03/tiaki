@@ -10,12 +10,14 @@ PUB_KEY=""
 LABEL="tiaki-dev"
 KIND="os"
 PROFILE="debug"
+OVERLAY_MODULE="${TIAKI_OVERLAY_MODULE:-}"
 CMDLINE="console=ttyS0 quiet"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --out) OUT_DIR="$2"; shift 2 ;;
         --kernel) KERNEL_PATH="$2"; shift 2 ;;
+        --overlay-module) OVERLAY_MODULE="$2"; shift 2 ;;
         --key) PRIV_KEY="$2"; shift 2 ;;
         --pub) PUB_KEY="$2"; shift 2 ;;
         --label) LABEL="$2"; shift 2 ;;
@@ -91,9 +93,30 @@ install_elf_with_libs "$BIN_DIR/agentd" "$INITRD_ROOT" "usr/local/bin/agentd"
 
 if command -v busybox >/dev/null 2>&1; then
     install_elf_with_libs "$(command -v busybox)" "$INITRD_ROOT" "bin/busybox"
-    for applet in sh ls cat echo mount umount mkdir ps grep poweroff reboot sleep; do
+    for applet in sh ls cat echo mount umount mkdir ps grep poweroff reboot sleep insmod; do
         ln -sf busybox "$INITRD_ROOT/bin/$applet"
     done
+fi
+
+# Distro kernels often build overlayfs as a module. Ship it so PID 1 can load it
+# (writable overlay on top of the read-only squashfs). Optional: without it the
+# boot still works and just reports overlay=false.
+if [[ -z "$OVERLAY_MODULE" ]]; then
+    KVER=$(basename "$KERNEL_PATH" | sed -n 's/^vmlinuz-//p')
+    for dir in /usr/lib/modules /lib/modules; do
+        for cand in "$dir/$KVER"/kernel/fs/overlayfs/overlay.ko*; do
+            [[ -n "$KVER" && -f "$cand" ]] && OVERLAY_MODULE="$cand" && break 2
+        done
+    done
+fi
+if [[ -n "$OVERLAY_MODULE" && -f "$OVERLAY_MODULE" ]]; then
+    mkdir -p "$INITRD_ROOT/lib/modules"
+    case "$OVERLAY_MODULE" in
+        *.zst) zstd -d -q -c "$OVERLAY_MODULE" > "$INITRD_ROOT/lib/modules/overlay.ko" ;;
+        *.xz)  xz -d -c "$OVERLAY_MODULE" > "$INITRD_ROOT/lib/modules/overlay.ko" ;;
+        *)     cp "$OVERLAY_MODULE" "$INITRD_ROOT/lib/modules/overlay.ko" ;;
+    esac
+    echo "[build-image] Bundled overlay module from $OVERLAY_MODULE"
 fi
 
 cp "$REPO_ROOT/image/rescue/rescue-shell.sh" "$INITRD_ROOT/usr/local/bin/tiaki-rescue-shell"

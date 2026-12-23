@@ -21,7 +21,7 @@
 //!
 //! Global flags:
 //!   --principal <id>   default user:local
-//!   --mode <mode>      guarded | full (default guarded)
+//!   --mode <mode>      guarded | full | read-only (default guarded)
 //!
 //! State, log, snapshots, grants, and plugins live under `$TIAKI_HOME`
 //! (default `.tiaki`).
@@ -54,16 +54,25 @@ pub(crate) struct Global {
     /// Whether `--mode` was given. Commands that default to full access (the
     /// MCP server) only honour guarded when the human asked for it.
     pub(crate) mode_explicit: bool,
+    /// When true, route this principal's state/log/snapshots to a private 0700
+    /// directory under `$TIAKI_HOME/principals/<owner>/`.
+    pub(crate) isolated_ledger: bool,
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<String> = env::args().skip(1).collect();
     let (global, args) = parse_global(&raw)?;
 
-    let home = env::var("TIAKI_HOME")
+    let base_home = env::var("TIAKI_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(".tiaki"));
-    std::fs::create_dir_all(&home)?;
+    let home = if global.isolated_ledger {
+        agentic_sandbox::PrincipalBoundary::resolve(&global.principal)
+            .ensure_ledger_dir(&base_home)?
+    } else {
+        std::fs::create_dir_all(&base_home)?;
+        base_home
+    };
 
     // Repair runs before the ledger opens: a corrupt chain fails `open`.
     if args.first().map(String::as_str) == Some("log") && args.iter().any(|arg| arg == "--repair") {
@@ -91,13 +100,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("grants") => print_grants(&engine),
         Some("grant") => grant(&mut engine, &global, &args)?,
         Some("revoke") => revoke(&mut engine, &global, &args)?,
-        Some("sandbox") => sandbox(&engine, &global, &args)?,
+        Some("sandbox") => sandbox(&mut engine, &global, &home, &args)?,
         Some("plugin") => plugin(&mut engine, &global, &home, &args)?,
         Some("ui") => ui(&mut engine, &global, &args)?,
         Some("inference") => inference(&mut engine, &global, &args)?,
         Some("agent") => agent_command(&mut engine, &global, &home, &args)?,
         Some("session") => session_command(&mut engine, &global, &home, &args)?,
         Some("generation") => generation_command(&mut engine, &global, &home, &args)?,
+        Some("update") => {
+            // Friendly front door for OS updates: `agentd update` shows status,
+            // `agentd update <image-dir>` stages + boots + commits it, and the
+            // generation subcommands (stage, boot, commit, ...) also work.
+            let known = [
+                "list", "history", "status", "verify", "stage", "update", "boot", "commit",
+                "rollback",
+            ];
+            let mut rewritten = args.clone();
+            rewritten[0] = "generation".into();
+            match rewritten.get(1).map(String::as_str) {
+                None => rewritten.push("status".into()),
+                Some(second) if !known.contains(&second) && !second.starts_with("--") => {
+                    rewritten.insert(1, "update".into());
+                }
+                _ => {}
+            }
+            generation_command(&mut engine, &global, &home, &rewritten)?
+        }
         Some("mcp") => mcp_command(&mut engine, &global, &home, &args)?,
         _ => print_usage(),
     }
@@ -156,6 +184,7 @@ fn parse_global(args: &[String]) -> Result<(Global, Vec<String>), Box<dyn std::e
             .unwrap_or_else(|| "user:local".to_string()),
         mode: AccessMode::Guarded,
         mode_explicit: false,
+        isolated_ledger: false,
     };
     let mut rest = Vec::new();
     let mut index = 0;
@@ -171,10 +200,15 @@ fn parse_global(args: &[String]) -> Result<(Global, Vec<String>), Box<dyn std::e
             }
             "--mode" => {
                 let value = args.get(index + 1).ok_or("--mode needs a value")?;
-                global.mode = AccessMode::parse(value)
-                    .ok_or_else(|| format!("unknown mode '{value}'; use guarded or full"))?;
+                global.mode = AccessMode::parse(value).ok_or_else(|| {
+                    format!("unknown mode '{value}'; use guarded, full or read-only")
+                })?;
                 global.mode_explicit = true;
                 index += 2;
+            }
+            "--isolated-ledger" => {
+                global.isolated_ledger = true;
+                index += 1;
             }
             other => {
                 rest.push(other.to_string());
@@ -275,28 +309,42 @@ pub(crate) fn now_nanos() -> u128 {
 pub(crate) fn print_usage() {
     println!("agentd — Tiaki control plane");
     println!();
-    println!("  agentd check <path> <value> [--intent <text>]");
-    println!("  agentd apply <path> <value> [--intent <text>] [--dry-run]");
-    println!("  agentd revert <transaction-id>");
-    println!("  agentd log | state | verify");
-    println!("  agentd grants");
-    println!("  agentd grant <principal> <action> <resource> [--approval] [--max-per-minute N]");
-    println!("  agentd revoke <principal> <action> <resource>");
-    println!("  agentd sandbox <command> [args...] [--network]   (plan, probe, bench)");
-    println!("  agentd plugin <command> ...   (list, install, update, remove, ...)");
+    println!("Core (what you use day to day):");
     println!(
-        "  agentd ui <command> ...       (get, render, serve, set, edit, reset, demo, keymap)"
+        "  agentd agent <command> ...        run an AI agent (run, list, show, default, notify)"
+    );
+    println!("  agentd mcp serve                  the tool server agents talk to (sandboxed, session = undo unit)");
+    println!("  agentd sandbox run [--profile p] [--workdir d] [--network] -- <cmd>");
+    println!(
+        "  agentd log | verify               what changed, and prove the ledger is untampered"
+    );
+    println!("  agentd revert <transaction-id>    undo one change");
+    println!(
+        "  agentd update [<image-dir>]       OS update status, or stage + boot + commit an image"
     );
     println!(
-        "  agentd inference <command> ... (models, load, unload, ask, bench, stats, cache, burst)"
+        "                                    (also: update stage|boot|commit|rollback|verify|list)"
     );
-    println!("  agentd agent <command> ... (run, notify, list, show, default)");
-    println!("  agentd session <command> ...   (capture, show, restore, clear)");
-    println!("  agentd generation <command> ... (list, stage, update, boot, commit, rollback)");
+    println!();
+    println!("Advanced / experimental (kept for compatibility):");
+    println!(
+        "  agentd check|apply <path> <value> [--intent <text>] [--dry-run]   edit config state"
+    );
+    println!("  agentd state                      show config state");
+    println!("  agentd grants | grant | revoke    capability grants (who may do what)");
+    println!("  agentd ui <command> ...           desktop.json tree (get, render, serve, set, edit, reset, demo, keymap)");
+    println!("  agentd plugin <command> ...       plugins (list, install, update, remove, ...) — not executed yet");
+    println!("  agentd inference <command> ...    simulated inference broker (models, load, ask, bench, ...)");
+    println!("  agentd generation <command> ...   same as `update`, low-level");
+    println!("  agentd session <command> ...      reboot snapshot of open windows (capture, show, restore, clear)");
+    println!("                                    NOT the same as an MCP session (session.begin/commit/revert)");
     println!();
     println!("Global flags:");
     println!("  --principal <id>   default user:local");
-    println!("  --mode guarded|full   default guarded");
+    println!("  --mode guarded|full|read-only   default guarded");
+    println!("      guarded   risky actions wait for approval");
+    println!("      full      agent acts freely inside its grants (still logged + undoable)");
+    println!("      read-only agent can look and run commands, but nothing can be written");
     println!();
     println!("State, log, snapshots, grants, and plugins live in $TIAKI_HOME (default .tiaki).");
 }

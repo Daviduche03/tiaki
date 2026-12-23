@@ -4,28 +4,38 @@
 //! kernel can enforce it, and `sandbox bench` measures the split two weights
 //! actually produce. Nothing here pretends: an unavailable backend says why.
 
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::{now_secs, Global, Ledger};
+use crate::{now_nanos, now_secs, Global, Ledger};
 use agentic_capability::{ActionClass, Principal};
+use agentic_core_log::{Impact, Status, Summary};
 use agentic_sandbox::{
-    plan_shell, root_from_env, weight_for_shares, CgroupProvisioner, SandboxProfile,
-    SandboxProvisioner, SandboxSpec, ShellRequest,
+    exec_isolated, plan_shell, root_from_env, weight_for_shares, CgroupProvisioner,
+    IsolationReport, PrincipalBoundary, SandboxProfile, SandboxProvisioner, SandboxSpec,
+    ShellRequest,
+};
+use agentic_transaction::{
+    create_snapshot, detect_backend, diff_snapshot, rollback_snapshot, AccessMode, SandboxClass,
 };
 
 pub(crate) fn sandbox(
-    engine: &Ledger,
+    engine: &mut Ledger,
     global: &Global,
+    home: &Path,
     args: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
     if args.len() < 2 {
-        return Err("usage: agentd sandbox <command|probe|bench> [args...] [--network]".into());
+        return Err(
+            "usage: agentd sandbox <run|probe|bench|<command>> [args...] [--profile <p>] [--workdir <dir>] [--network]".into(),
+        );
     }
 
     match args[1].as_str() {
-        "probe" => return probe(),
+        "probe" => return probe(global, home),
         "bench" => return bench(),
+        "run" => return run_sandboxed(engine, global, home, &args[2..]),
         _ => {}
     }
 
@@ -80,17 +90,234 @@ pub(crate) fn sandbox(
 
     let root = root_from_env();
     let report = CgroupProvisioner::probe(&root);
-    println!("  backend:   {}", report.backend());
+    let isolation = IsolationReport::probe();
+    println!("  cgroup:    {}", report.backend());
+    println!("  isolation: {}", isolation.summary());
     if let Some(reason) = &report.reason {
         println!("  reason:    {reason}");
     }
     Ok(())
 }
 
-fn probe() -> Result<(), Box<dyn std::error::Error>> {
+fn run_sandboxed(
+    engine: &mut Ledger,
+    global: &Global,
+    home: &Path,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut profile_override: Option<SandboxProfile> = None;
+    let mut workdir: Option<PathBuf> = None;
+    let mut network = false;
+    let mut cmd_parts: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--profile" => {
+                let val = args.get(i + 1).ok_or("--profile needs a value")?;
+                profile_override = Some(
+                    SandboxProfile::parse(val)
+                        .ok_or_else(|| format!("unknown sandbox profile '{val}'"))?,
+                );
+                i += 2;
+            }
+            "--workdir" => {
+                let val = args.get(i + 1).ok_or("--workdir needs a path")?;
+                workdir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--network" => {
+                network = true;
+                i += 1;
+            }
+            "--" => {
+                cmd_parts.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            other => {
+                cmd_parts.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let Some(command) = cmd_parts.first().cloned() else {
+        return Err(
+            "usage: agentd sandbox run [--profile <p>] [--workdir <dir>] [--network] [--] <cmd> [args...]".into(),
+        );
+    };
+    let command_args = cmd_parts[1..].to_vec();
+
+    let resource = shell_resource(&global.principal);
+    let authorization = engine.authority().authorize_action(
+        &global.principal,
+        global.mode,
+        ActionClass::ShellExec,
+        &resource,
+        now_secs(),
+    );
+    if !authorization.is_clear() {
+        println!("sandbox denied");
+        println!("  reason: {}", authorization.reason);
+        std::process::exit(2);
+    }
+
+    let mut profile =
+        profile_override.unwrap_or_else(|| SandboxProfile::from(authorization.sandbox));
+    if global.mode == AccessMode::ReadOnly {
+        profile = SandboxProfile::Inspect;
+    }
+    let request = ShellRequest {
+        principal: global.principal.clone(),
+        profile,
+        command: command.clone(),
+        args: command_args.clone(),
+        network,
+        timeout_secs: 30,
+    };
+    let spec = plan_shell(&request);
+    let txn_id = format!("sandbox_{:x}", now_nanos());
+
+    // Take a real filesystem snapshot of --workdir before execution.
+    let fs_snap = match &workdir {
+        Some(dir) => {
+            let snap = create_snapshot(dir, &home.join("fs-snapshots"), &txn_id)?;
+            println!("snapshot:  {} ({})", snap.id, snap.backend.as_str());
+            Some(snap)
+        }
+        None => None,
+    };
+
+    let output = exec_isolated(&spec, workdir.as_deref())?;
+    println!("profile:   {}", spec.profile.as_str());
+    println!("enforced:  {}", output.enforced.join(" + "));
+    println!("exit code: {}", output.exit_code);
+    if !output.stdout.is_empty() {
+        print!("{}", output.stdout);
+    }
+    if !output.stderr.is_empty() {
+        eprint!("{}", output.stderr);
+    }
+
+    let mut diff_summary = "no workdir snapshot".to_string();
+    let mut rolled_back = false;
+    if let Some(snap) = &fs_snap {
+        let diff = diff_snapshot(snap)?;
+        diff_summary = diff.summary();
+        println!("fs diff:   {diff_summary}");
+        if output.exit_code != 0 && !diff.is_empty() {
+            rollback_snapshot(snap)?;
+            rolled_back = true;
+            println!(
+                "rollback:  restored {} to pre-command snapshot",
+                snap.target.display()
+            );
+        }
+    }
+
+    let status = if output.exit_code == 0 {
+        Status::Committed
+    } else {
+        Status::Reverted
+    };
+    let summary_text = format!(
+        "Ran '{}' in {} sandbox ({}); exit={}, {}{}.",
+        command,
+        spec.profile.as_str(),
+        output.enforced.join("+"),
+        output.exit_code,
+        diff_summary,
+        if rolled_back { " [rolled back]" } else { "" }
+    );
+    let _ = engine.record(
+        &global.principal,
+        global.mode,
+        SandboxClass::from(spec.profile),
+        &txn_id,
+        "Sandboxed shell execution",
+        Summary::new(summary_text, String::new(), "rule-based", true),
+        Impact::none(),
+        status,
+        vec!["shell.exec".into()],
+    );
+
+    if output.exit_code != 0 {
+        std::process::exit(output.exit_code);
+    }
+    Ok(())
+}
+
+fn probe(global: &Global, home: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let root = root_from_env();
-    println!("cgroup root: {}", root.display());
     let report = CgroupProvisioner::probe(&root);
+    let isolation = IsolationReport::probe();
+    let boundary = PrincipalBoundary::resolve(&global.principal);
+    let fs_backend = detect_backend(home);
+
+    println!("kernel isolation:");
+    println!(
+        "  user ns:   {}",
+        if isolation.user_ns {
+            "available"
+        } else {
+            "unavailable"
+        }
+    );
+    println!(
+        "  net ns:    {}",
+        if isolation.net_ns {
+            "available"
+        } else {
+            "unavailable"
+        }
+    );
+    println!(
+        "  seccomp:   {}",
+        if isolation.seccomp.supported {
+            "available (BPF)"
+        } else {
+            isolation.seccomp.reason.as_deref().unwrap_or("unavailable")
+        }
+    );
+    println!(
+        "  landlock:  {}",
+        if isolation.landlock.supported {
+            format!(
+                "available (ABI v{})",
+                isolation.landlock.abi_version.unwrap_or(1)
+            )
+        } else {
+            isolation
+                .landlock
+                .reason
+                .clone()
+                .unwrap_or_else(|| "unavailable".into())
+        }
+    );
+    println!("  enforced:  {}", isolation.summary());
+    println!("  fs snap:   {}", fs_backend.as_str());
+    println!();
+    println!("principal boundary:");
+    println!("  principal: {}", boundary.principal);
+    println!("  owner:     {}", boundary.owner);
+    println!(
+        "  uid/gid:   {}:{} ({})",
+        boundary.uid,
+        boundary.gid,
+        if boundary.is_os_user {
+            "os user"
+        } else {
+            "isolated range"
+        }
+    );
+    let ledger_path = if global.isolated_ledger {
+        home.to_path_buf()
+    } else {
+        boundary.ledger_dir(home)
+    };
+    println!("  ledger:    {}", ledger_path.display());
+    println!();
+    println!("cgroup root: {}", root.display());
     println!(
         "cgroup v2:   {}",
         if report.mounted {
