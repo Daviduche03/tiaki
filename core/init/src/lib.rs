@@ -4,6 +4,8 @@
 //! focus, workspace, app values, and pending transactions. Restoring it makes a
 //! generation swap feel like a repaint rather than a logout.
 
+pub mod pid1;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;

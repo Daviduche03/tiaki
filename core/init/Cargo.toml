@@ -6,4 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+agentic-core-boot = { path = "../boot" }
+agentic-core-rollback = { path = "../rollback" }
 agentic-json = { path = "../json" }
+
+[[bin]]
+name = "tiaki-init"
+path = "src/bin/tiaki-init.rs"

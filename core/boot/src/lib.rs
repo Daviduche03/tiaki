@@ -4,6 +4,10 @@
 //! `SimulatedKexec` records the boot instead, so the generation lifecycle and
 //! health gates are testable everywhere.
 
+pub mod ed25519;
+pub mod manifest;
+pub mod tpm;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -12,6 +16,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agentic_core_log::{digest, hex};
+
+pub use ed25519::{CryptoError, PublicKey, Signature};
+pub use manifest::{
+    payload_digest, ImageKind, ImageManifest, SignedBootChain, MANIFEST_FILENAME, MANIFEST_VERSION,
+    SIGNATURE_FILENAME,
+};
+pub use tpm::{MeasuredBootLog, MeasurementEvent, TIAKI_GENERATION_PCR};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BootImage {
@@ -34,6 +45,34 @@ impl BootImage {
             initrd: if initrd.exists() { Some(initrd) } else { None },
             cmdline: "quiet".into(),
         }
+    }
+
+    pub fn from_manifest(
+        generation: impl Into<String>,
+        root: impl Into<PathBuf>,
+        manifest: &ImageManifest,
+    ) -> Self {
+        let root = root.into();
+        let generation = generation.into();
+        let kernel = root.join(&manifest.kernel);
+        let initrd = manifest.initrd.as_ref().map(|p| root.join(p));
+        let cmdline = if manifest.cmdline.contains("tiaki.generation=") {
+            manifest.cmdline.clone()
+        } else {
+            format!("{} tiaki.generation={}", manifest.cmdline, generation)
+        };
+        Self {
+            generation,
+            root,
+            kernel,
+            initrd,
+            cmdline,
+        }
+    }
+
+    pub fn with_cmdline(mut self, cmdline: impl Into<String>) -> Self {
+        self.cmdline = cmdline.into();
+        self
     }
 
     pub fn validate(&self) -> Result<(), BootError> {
@@ -157,13 +196,46 @@ impl Kexec for SimulatedKexec {
 /// set, because `kexec -e` replaces the running kernel.
 pub struct LinuxKexec {
     pub kexec: PathBuf,
+    /// When true, prefer `kexec -s --load` (`kexec_file_load` syscall), which
+    /// is required under UEFI Secure Boot / kernel lockdown.
+    pub use_file_load: bool,
 }
 
 impl LinuxKexec {
     pub fn new() -> Self {
+        let kexec = ["/sbin/kexec", "/usr/sbin/kexec", "/bin/kexec"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from("/sbin/kexec"));
         Self {
-            kexec: PathBuf::from("/sbin/kexec"),
+            kexec,
+            use_file_load: false,
         }
+    }
+
+    pub fn with_file_load(mut self, enabled: bool) -> Self {
+        self.use_file_load = enabled;
+        self
+    }
+
+    /// Preflight check: verify the kexec binary exists and the kernel has not
+    /// disabled kexec loading via `/proc/sys/kernel/kexec_load_disabled`.
+    pub fn preflight(&self) -> Result<(), KexecError> {
+        if !self.kexec.exists() {
+            return Err(KexecError::new(format!(
+                "kexec binary not found at {}",
+                self.kexec.display()
+            )));
+        }
+        if let Ok(disabled) = fs::read_to_string("/proc/sys/kernel/kexec_load_disabled") {
+            if disabled.trim() == "1" {
+                return Err(KexecError::new(
+                    "kernel has kexec disabled (/proc/sys/kernel/kexec_load_disabled == 1)",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -190,8 +262,12 @@ impl Kexec for LinuxKexec {
                     "refusing to kexec; set TIAKI_ALLOW_KEXEC=1 to allow a real reboot",
                 ));
             }
+            self.preflight()?;
             let started_at = now_millis();
             let mut load = std::process::Command::new(&self.kexec);
+            if self.use_file_load {
+                load.arg("-s");
+            }
             load.arg("--load")
                 .arg(&image.kernel)
                 .arg("--command-line")
@@ -265,6 +341,30 @@ pub fn boot_generation(
     BootChain::new(expected_digest).verify(&image.root)?;
     image.validate()?;
     kexec.boot(image).map_err(BootError::Kexec)
+}
+
+/// Verify both the staged directory digest and the Ed25519 manifest signature,
+/// record measurements into `measured_log`, and boot the generation.
+pub fn boot_signed_generation(
+    kexec: &mut dyn Kexec,
+    image: &BootImage,
+    expected_digest: &str,
+    chain: &SignedBootChain,
+    measured_log: &mut MeasuredBootLog,
+) -> Result<(ImageManifest, BootTiming), BootError> {
+    BootChain::new(expected_digest).verify(&image.root)?;
+    let manifest = chain.verify_image(&image.root)?;
+    image.validate()?;
+
+    measured_log.extend(
+        TIAKI_GENERATION_PCR,
+        format!("generation:{}", image.generation),
+        expected_digest.as_bytes(),
+    );
+    measured_log.extend(TIAKI_GENERATION_PCR, "cmdline", image.cmdline.as_bytes());
+
+    let timing = kexec.boot(image).map_err(BootError::Kexec)?;
+    Ok((manifest, timing))
 }
 
 /// A stable content digest for an image directory: sorted relative paths plus
@@ -381,6 +481,7 @@ pub enum BootError {
     Io(io::Error),
     MissingImage(String),
     DigestMismatch { expected: String, actual: String },
+    InvalidSignature(String),
     Kexec(KexecError),
 }
 
@@ -395,6 +496,7 @@ impl fmt::Display for BootError {
                     "image digest mismatch: expected {expected}, got {actual}"
                 )
             }
+            BootError::InvalidSignature(reason) => write!(f, "invalid image signature: {reason}"),
             BootError::Kexec(error) => write!(f, "kexec failed: {error}"),
         }
     }
