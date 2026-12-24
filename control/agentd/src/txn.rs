@@ -31,12 +31,13 @@ pub(crate) fn check(
 pub(crate) fn apply(
     engine: &mut Ledger,
     global: &Global,
+    home: &std::path::Path,
     args: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let invocation = parse_invocation(args)?;
     let operations = vec![Operation::Set {
-        path: invocation.path,
-        value: invocation.value,
+        path: invocation.path.clone(),
+        value: invocation.value.clone(),
     }];
 
     if invocation.dry_run {
@@ -73,7 +74,38 @@ pub(crate) fn apply(
             println!("  {}", error.transaction.summary.one_line);
             println!("  reason: {}", error.reason);
             let code = match error.transaction.status {
-                Status::PendingApproval => 3,
+                Status::PendingApproval => {
+                    if let Ok(mut store) = agentic_ui_compositor::ApprovalStore::open(home) {
+                        let req = agentic_runtime_abi::ApprovalRequest::new(
+                            &global.principal,
+                            "agentd",
+                            "agentd",
+                            &invocation.path,
+                            format!("Set {} = {}", invocation.path, invocation.value),
+                            "state.write",
+                            agentic_runtime_abi::Risk::High,
+                            &error.reason,
+                        );
+                        let action = agentic_ui_compositor::PendingAction::StateSet {
+                            path: invocation.path.clone(),
+                            value: invocation.value.clone(),
+                            intent: invocation.intent.clone(),
+                        };
+                        if let Ok(ch) = store.enqueue(
+                            req,
+                            action,
+                            Some(error.transaction.id.clone()),
+                            crate::now_secs(),
+                            agentic_ui_compositor::DEFAULT_TTL_SECS,
+                        ) {
+                            println!("  challenge: {}", ch.id);
+                            println!(
+                                "  approve via compositor prompt (tiaki-shell approve) or trusted device: agentd approve list"
+                            );
+                        }
+                    }
+                    3
+                }
                 _ => 2,
             };
             std::process::exit(code);

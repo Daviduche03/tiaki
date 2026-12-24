@@ -104,23 +104,38 @@ and multi-user principal boundaries are now implemented:
     inside the booted OS image. See [sandbox profiles spec](specs/sandbox-profiles.md)
     and [transaction spec](specs/transaction.md).
 
-## 3. Compositor-Level Trusted Input & Approval UI
+## 3. Compositor-Level Trusted Input & Approval UI *(implemented — bare-metal libinput/Wayland live test remains)*
 
-[`runtime/abi/src/approval.rs`](../runtime/abi/src/approval.rs) models
-physical vs. synthetic input, and guarded mode produces `pending-approval`,
-but the OS boundary isn't closed yet.
+Implemented in `ui/compositor`, `control/agentd`, and `ui/shell`:
 
-- **Hardware input trust marking:** Distinguish real kernel (`libinput`)
-  physical input from synthetic/injected events at the compositor layer, so
-  an agent can't approve its own elevated actions. See
+- **Hardware input provenance (`ui/compositor/src/evdev.rs`):**
+  - Inspects `/sys/class/input/event*` (`id/bustype`, `name`, `phys`, canonical
+    sysfs path) to classify physical hardware buses (`USB`, `i8042`, `I2C`,
+    `PCI`, `Bluetooth`, `SPI`, `RMI`) as `Trust::Physical` and fails closed to
+    `Trust::Synthetic` for `BUS_VIRTUAL` (`0x0006`), `/sys/devices/virtual/`,
+    `uinput`/`ydotool`/`wtype`/Wayland virtual keyboard & pointer protocols.
+  - Decodes raw 24-byte Linux `struct input_event` packets (`EV_KEY` Enter/Y/Esc/N).
+- **Device key provisioning & compositor attestation (`ui/compositor/src/keyring.rs`):**
+  - Persistent `0600` keyring in `$TIAKI_HOME/approvals/` with `/dev/urandom`
+    256-bit trusted-device keys (`devices.json`, with revocation) and a
+    compositor-owned `compositor.key` that signs physical-input attestations so
+    an agent cannot spoof `--trust physical` over CLI/IPC.
+- **Persistent approval queue & `agentd approve` (`ui/compositor/src/store.rs`, `control/agentd/src/approve.rs`, `txn.rs`):**
+  - Guarded-mode `PendingApproval` transactions automatically enqueue a
+    persistent challenge (`appr_...`) and emit a shell notification so the top
+    bar `1 approval` chip lights up.
+  - `agentd approve [list|probe|devices|sign|decide]` enforces ADR 0008:
+    synthetic and unattested attempts are rejected, logged on the ledger, and
+    never consume the challenge; valid physical or trusted-device approvals
+    commit the queued transaction on the ledger.
+- **Compositor-owned approval overlay (`ui/shell/src/approve.rs`, `bar.rs`):**
+  - `tiaki-shell approve` renders a Wayland `Layer::Overlay` modal with
+    `KeyboardMode::Exclusive`, checks GDK event/device provenance, signs the
+    physical attestation, and submits the decision. Clicking the top bar
+    approval chip opens it directly.
+- **Still remaining for bare metal:** end-to-end test with real `libinput`
+  hardware + `wtype`/`ydotool` inside a running Sway/Wayland session. See
   [ADR 0008](adr/0008-trusted-input-approval.md).
-- **Trusted approval UI & device keys:** A live system prompt wired to
-  `pending-approval` transactions, plus key provisioning for signed
-  trusted-device approvals.
-
-**Done when:** a synthetic `wtype`/`ydotool`-style event can never satisfy a
-guarded-mode elevation, and only a physical key/trackpad press on the
-compositor-owned prompt can.
 
 ## 4. Real Plugin Execution & Supervision
 

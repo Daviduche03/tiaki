@@ -10,6 +10,7 @@
 //!   tiaki-shell dock      floating application dock
 //!   tiaki-shell launcher  Spotlight-style launcher
 
+mod approve;
 mod bar;
 mod chrome;
 mod clock;
@@ -53,6 +54,7 @@ fn main() -> ExitCode {
     let tree = model::load_tree();
 
     match mode.as_str() {
+        "approve" => approve::run(),
         "bar" => bar::run(&tree),
         "chrome" => chrome::run(),
         "dock" => dock::run(&tree),

@@ -249,7 +249,7 @@ fn approval_chip() -> (gtk::Button, gtk::Label) {
     row.pack_start(&label, false, false, 0);
 
     button.add(&row);
-    button.connect_clicked(|_| system::run_action("notifications.open"));
+    button.connect_clicked(|_| launch_popup("approve", ""));
     (button, label)
 }
 
