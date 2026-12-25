@@ -6,3 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+agentic-core-log = { path = "../../core/log" }
+agentic-json = { path = "../../core/json" }
+agentic-runtime-abi = { path = "../../runtime/abi" }

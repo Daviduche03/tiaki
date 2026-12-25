@@ -22,6 +22,7 @@ dependencies = [
  "agentic-runtime-opencode",
  "agentic-sandbox",
  "agentic-transaction",
+ "agentic-ui-compositor",
  "agentic-ui-tree",
  "agentic-widgets",
 ]
@@ -161,6 +162,11 @@ dependencies = [
 [[package]]
 name = "agentic-ui-compositor"
 version = "0.0.0"
+dependencies = [
+ "agentic-core-log",
+ "agentic-json",
+ "agentic-runtime-abi",
+]
 
 [[package]]
 name = "agentic-ui-tree"

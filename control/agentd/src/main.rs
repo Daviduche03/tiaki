@@ -85,7 +85,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     match args.first().map(String::as_str) {
         Some("check") => check(&engine, &global, &args)?,
-        Some("apply") => apply(&mut engine, &global, &args)?,
+        Some("apply") => apply(&mut engine, &global, &home, &args)?,
+        Some("approve") => approve_command(&mut engine, &global, &home, &args)?,
         Some("revert") => revert(&mut engine, &global, &args)?,
         Some("log") => print_log(&engine),
         Some("state") => print_state(&engine),
@@ -263,6 +264,7 @@ pub(crate) fn parse_invocation(args: &[String]) -> Result<Invocation, Box<dyn st
 }
 
 mod agent;
+mod approve;
 mod auth;
 mod generation;
 mod health;
@@ -276,6 +278,7 @@ mod txn;
 mod ui;
 
 use crate::agent::agent_command;
+use crate::approve::approve_command;
 use crate::auth::{grant, revoke};
 use crate::inference::inference;
 use crate::plugin::plugin;
@@ -319,6 +322,9 @@ pub(crate) fn print_usage() {
         "  agentd log | verify               what changed, and prove the ledger is untampered"
     );
     println!("  agentd revert <transaction-id>    undo one change");
+    println!(
+        "  agentd approve [list|probe|devices|decide]   trusted-input approvals & device keys"
+    );
     println!(
         "  agentd update [<image-dir>]       OS update status, or stage + boot + commit an image"
     );

@@ -11,6 +11,7 @@ rust-version = "1.75"
 
 [dependencies]
 agentic-json = { path = "../../core/json" }
+agentic-ui-compositor = { path = "../compositor" }
 agentic-ui-tree = { path = "../tree" }
 gtk = "0.18"
 gtk-layer-shell = { version = "0.8.2", features = ["v0_6"] }

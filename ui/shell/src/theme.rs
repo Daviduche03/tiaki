@@ -10,8 +10,8 @@ use gtk::prelude::*;
 use gtk_layer_shell::LayerShell;
 
 use crate::{
-    bar, chrome, control, dock, files, greet, launcher, menu, notify, overview, settings, setup,
-    switcher,
+    approve, bar, chrome, control, dock, files, greet, launcher, menu, notify, overview, settings,
+    setup, switcher,
 };
 
 /// Height of the top bar and its exclusive zone. The titlebar overlay and
@@ -44,6 +44,7 @@ fn all_sheets() -> Vec<&'static str> {
     sheets.extend_from_slice(control::STYLE_SHEETS);
     sheets.extend_from_slice(files::STYLE_SHEETS);
     sheets.extend_from_slice(notify::STYLE_SHEETS);
+    sheets.extend_from_slice(approve::STYLE_SHEETS);
     sheets.extend_from_slice(setup::STYLE_SHEETS);
     sheets.extend_from_slice(switcher::STYLE_SHEETS);
     sheets.extend_from_slice(overview::STYLE_SHEETS);

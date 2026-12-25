@@ -28,3 +28,4 @@ agentic-agents = { path = "../agents" }
 agentic-core-rollback = { path = "../../core/rollback" }
 agentic-core-boot = { path = "../../core/boot" }
 agentic-core-init = { path = "../../core/init" }
+agentic-ui-compositor = { path = "../../ui/compositor" }
