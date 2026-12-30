@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 agentic-json = { path = "../../core/json" }
 agentic-toml = { path = "../../core/toml" }
+agentic-core-boot = { path = "../../core/boot" }
 agentic-core-log = { path = "../../core/log" }
 agentic-transaction = { path = "../transaction" }
 agentic-sandbox = { path = "../sandbox" }

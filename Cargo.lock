@@ -97,6 +97,7 @@ version = "0.0.0"
 name = "agentic-plugin-host"
 version = "0.0.0"
 dependencies = [
+ "agentic-core-boot",
  "agentic-core-log",
  "agentic-json",
  "agentic-sandbox",

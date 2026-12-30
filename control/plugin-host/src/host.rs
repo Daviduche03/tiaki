@@ -35,6 +35,7 @@ pub enum PluginState {
     Loaded,
     Running,
     Stopped,
+    Quarantined(String),
     Broken(String),
 }
 
@@ -45,12 +46,28 @@ impl PluginState {
             PluginState::Loaded => "loaded",
             PluginState::Running => "running",
             PluginState::Stopped => "stopped",
+            PluginState::Quarantined(_) => "quarantined",
             PluginState::Broken(_) => "broken",
         }
     }
 
+    pub fn encode(&self) -> String {
+        match self {
+            PluginState::Quarantined(reason) => format!("quarantined:{reason}"),
+            PluginState::Broken(reason) => format!("broken:{reason}"),
+            other => other.as_str().to_string(),
+        }
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim() {
+        let trimmed = value.trim();
+        if let Some(reason) = trimmed.strip_prefix("quarantined:") {
+            return Some(PluginState::Quarantined(reason.to_string()));
+        }
+        if let Some(reason) = trimmed.strip_prefix("broken:") {
+            return Some(PluginState::Broken(reason.to_string()));
+        }
+        match trimmed {
             "installed" => Some(PluginState::Installed),
             "loaded" => Some(PluginState::Loaded),
             "running" => Some(PluginState::Running),
@@ -550,6 +567,52 @@ impl PluginHost {
         }
     }
 
+    /// Path to the currently active staged version directory of an installed plugin.
+    pub fn active_dir(&self, id: &str) -> Option<PathBuf> {
+        let plugin = self.plugins.get(id)?;
+        Some(
+            self.root
+                .join(id)
+                .join("versions")
+                .join(plugin.active.to_string()),
+        )
+    }
+
+    /// Quarantine a plugin (for example after a crash loop or bad signature).
+    /// Quarantined plugins cannot be loaded, started, or executed until an
+    /// operator explicitly unquarantines or replaces them.
+    pub fn quarantine(&mut self, id: &str, reason: impl Into<String>) -> Result<(), HostError> {
+        let plugin_dir = self.root.join(id);
+        let plugin = self
+            .plugins
+            .get_mut(id)
+            .ok_or_else(|| HostError::NotFound(id.to_string()))?;
+        plugin.state = PluginState::Quarantined(reason.into());
+        write_state(&plugin_dir, &plugin.state)?;
+        Ok(())
+    }
+
+    /// Clear quarantine so a human operator can bring a repaired plugin back.
+    pub fn unquarantine(&mut self, id: &str) -> Result<(), HostError> {
+        let plugin_dir = self.root.join(id);
+        let plugin = self
+            .plugins
+            .get_mut(id)
+            .ok_or_else(|| HostError::NotFound(id.to_string()))?;
+        match plugin.state {
+            PluginState::Quarantined(_) => {
+                plugin.state = PluginState::Stopped;
+                write_state(&plugin_dir, &plugin.state)?;
+                Ok(())
+            }
+            _ => Err(HostError::BadState {
+                id: id.to_string(),
+                state: plugin.state.clone(),
+                action: "unquarantine",
+            }),
+        }
+    }
+
     /// Switch the active version to one already installed. Used for rollback.
     pub fn swap(&mut self, id: &str, version: Version) -> Result<Swap, HostError> {
         let plugin = self
@@ -844,7 +907,7 @@ fn write_text(path: &Path, text: &str) -> Result<(), HostError> {
 }
 
 fn write_state(plugin_dir: &Path, state: &PluginState) -> Result<(), HostError> {
-    write_text(&plugin_dir.join("state"), state.as_str())
+    write_text(&plugin_dir.join("state"), &state.encode())
 }
 
 fn read_state(plugin_dir: &Path) -> PluginState {
