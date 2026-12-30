@@ -1,0 +1,12 @@
+{
+  "id": "smollm2",
+  "version": "1.0.0",
+  "architecture": "llama",
+  "context_length": 8192,
+  "quantization": "q8_0x4",
+  "weights_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "tokenizer": "bpe",
+  "license": "Apache-2.0",
+  "backend": "kernrt",
+  "loaded": false
+}
