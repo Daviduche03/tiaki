@@ -58,6 +58,59 @@ impl SignatureVerifier for DigestVerifier {
     }
 }
 
+/// Verifies `ed25519:<128-hex>` signatures over the canonical plugin material
+/// using one or more trusted Ed25519 public keys (RFC 8032, pure Rust from
+/// `agentic-core-boot`).
+pub struct Ed25519Verifier {
+    keys: Vec<agentic_core_boot::ed25519::PublicKey>,
+}
+
+impl Ed25519Verifier {
+    pub fn new(keys: Vec<agentic_core_boot::ed25519::PublicKey>) -> Self {
+        Self { keys }
+    }
+
+    pub fn from_key_file(path: &Path) -> io::Result<Self> {
+        let text = fs::read_to_string(path)?;
+        let key = agentic_core_boot::ed25519::PublicKey::parse(&text)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        Ok(Self { keys: vec![key] })
+    }
+}
+
+impl SignatureVerifier for Ed25519Verifier {
+    fn verify(&self, root: &Path, manifest_text: &str, signature: &str) -> SignatureStatus {
+        let Some(_) = signature.strip_prefix("ed25519:") else {
+            return SignatureStatus::Rejected(format!(
+                "expected ed25519:<hex> signature, got scheme '{}'",
+                scheme(signature)
+            ));
+        };
+        let parsed = match agentic_core_boot::ed25519::Signature::parse(signature) {
+            Ok(sig) => sig,
+            Err(err) => {
+                return SignatureStatus::Rejected(format!("malformed ed25519 signature: {err}"));
+            }
+        };
+        if self.keys.is_empty() {
+            return SignatureStatus::Rejected("no trusted Ed25519 keys configured".into());
+        }
+        let material = match canonical_material(root, manifest_text) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return SignatureStatus::Rejected(format!("could not hash plugin: {err}"));
+            }
+        };
+        if self.keys.iter().any(|key| key.verify(&material, &parsed)) {
+            SignatureStatus::Verified
+        } else {
+            SignatureStatus::Rejected(
+                "ed25519 signature did not verify against any trusted release key".into(),
+            )
+        }
+    }
+}
+
 /// Accepts any non-empty signature as `Unverified`. Used only when the caller
 /// explicitly allows unverified plugins.
 pub struct PresenceVerifier;
@@ -76,8 +129,10 @@ fn scheme(signature: &str) -> &str {
     signature.split(':').next().unwrap_or(signature)
 }
 
-/// Compute the canonical `sha256:<hex>` signature for a plugin directory.
-pub fn compute_signature(root: &Path, manifest_text: &str) -> io::Result<String> {
+/// Canonical bytes covered by both `sha256:` and `ed25519:` plugin signatures:
+/// `plugin.toml` (minus the `[update] signature = ...` line), `\0`, then each
+/// asset file sorted by relative path as `<relpath>\0<sha256-hex>\n`.
+pub fn canonical_material(root: &Path, manifest_text: &str) -> io::Result<Vec<u8>> {
     let mut material = Vec::new();
     material.extend_from_slice(strip_signature(manifest_text).as_bytes());
     material.push(0);
@@ -98,6 +153,12 @@ pub fn compute_signature(root: &Path, manifest_text: &str) -> io::Result<String>
         material.push(b'\n');
     }
 
+    Ok(material)
+}
+
+/// Compute the canonical `sha256:<hex>` signature for a plugin directory.
+pub fn compute_signature(root: &Path, manifest_text: &str) -> io::Result<String> {
+    let material = canonical_material(root, manifest_text)?;
     Ok(format!("sha256:{}", hex(&digest(&material))))
 }
 
@@ -213,5 +274,73 @@ mod tests {
         let stripped = strip_signature(text);
         assert!(!stripped.contains("sha256:abc"));
         assert!(stripped.contains("channel"));
+    }
+
+    #[test]
+    fn ed25519_verifies_and_rejects_tampering() {
+        use std::process::Command;
+
+        let dir = sample_dir();
+        let key_dir = dir.with_extension("keys");
+        let _ = fs::remove_dir_all(&key_dir);
+        fs::create_dir_all(&key_dir).unwrap();
+        let priv_pem = key_dir.join("priv.pem");
+        let pub_pem = key_dir.join("pub.pem");
+
+        let ok = Command::new("openssl")
+            .args(["genpkey", "-algorithm", "ED25519", "-out"])
+            .arg(&priv_pem)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&key_dir);
+            return;
+        }
+        assert!(Command::new("openssl")
+            .args(["pkey", "-in"])
+            .arg(&priv_pem)
+            .args(["-pubout", "-out"])
+            .arg(&pub_pem)
+            .status()
+            .unwrap()
+            .success());
+
+        let template =
+            "[plugin]\nid = \"x.y\"\n\n[update]\nchannel = \"stable\"\nsignature = \"ed25519:placeholder\"\n";
+        let mat_path = key_dir.join("material.bin");
+        let sig_path = key_dir.join("material.sig");
+        fs::write(&mat_path, canonical_material(&dir, template).unwrap()).unwrap();
+        assert!(Command::new("openssl")
+            .args(["pkeyutl", "-sign", "-inkey"])
+            .arg(&priv_pem)
+            .args(["-rawin", "-in"])
+            .arg(&mat_path)
+            .arg("-out")
+            .arg(&sig_path)
+            .status()
+            .unwrap()
+            .success());
+
+        let sig_bytes = fs::read(&sig_path).unwrap();
+        let sig_str = format!("ed25519:{}", hex(&sig_bytes));
+        let manifest = template.replace("ed25519:placeholder", &sig_str);
+
+        let verifier = Ed25519Verifier::from_key_file(&pub_pem).expect("load pubkey");
+        assert_eq!(
+            verifier.verify(&dir, &manifest, &sig_str),
+            SignatureStatus::Verified
+        );
+
+        // Tampering with any asset must fail Ed25519 verification.
+        fs::write(dir.join("lib.so"), "tampered").unwrap();
+        assert!(matches!(
+            verifier.verify(&dir, &manifest, &sig_str),
+            SignatureStatus::Rejected(_)
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&key_dir);
     }
 }

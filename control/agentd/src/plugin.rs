@@ -1,9 +1,12 @@
 //! agentd command: Plugin lifecycle: install, load, swap, config, spec.
-use crate::{now_nanos, now_secs, Global, Ledger};
+use crate::{flag_value, now_nanos, now_secs, Global, Ledger};
 use agentic_capability::ActionClass;
 use agentic_core_log::{Impact, Status, Summary};
 use agentic_json::Json;
-use agentic_plugin_host::{DigestVerifier, InstallOptions, InstalledPlugin, PluginHost, Version};
+use agentic_plugin_host::{
+    run_plugin_validator, DigestVerifier, Ed25519Verifier, InstallOptions, InstalledPlugin,
+    PluginHost, SignatureVerifier, SupervisionPolicy, Supervisor, ValidationKind, Version,
+};
 use agentic_transaction::SandboxClass;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,7 +22,16 @@ pub(crate) fn plugin(
         return Ok(());
     };
 
-    let mut host = PluginHost::open(home.join("plugins"), Box::new(DigestVerifier))?;
+    let verifier: Box<dyn SignatureVerifier> = if let Some(key) = flag_value(args, "--key") {
+        if command == "sign" {
+            Box::new(DigestVerifier)
+        } else {
+            Box::new(Ed25519Verifier::from_key_file(Path::new(key))?)
+        }
+    } else {
+        Box::new(DigestVerifier)
+    };
+    let mut host = PluginHost::open(home.join("plugins"), verifier)?;
 
     match command {
         "list" => {
@@ -275,13 +287,210 @@ pub(crate) fn plugin(
         }
         "sign" => {
             let Some(dir) = args.get(2) else {
-                return Err("usage: agentd plugin sign <dir>".into());
+                return Err("usage: agentd plugin sign <dir> [--key <ed25519-privkey.pem>]".into());
             };
             let dir = PathBuf::from(dir);
             let manifest_text = std::fs::read_to_string(dir.join("plugin.toml"))?;
-            let signature =
-                agentic_plugin_host::signature::compute_signature(&dir, &manifest_text)?;
-            println!("{signature}");
+            if let Some(priv_key) = flag_value(args, "--key") {
+                let material = agentic_plugin_host::canonical_material(&dir, &manifest_text)?;
+                let tmp_in =
+                    std::env::temp_dir().join(format!("tiaki-plugin-mat-{}.bin", now_nanos()));
+                let tmp_sig =
+                    std::env::temp_dir().join(format!("tiaki-plugin-sig-{}.bin", now_nanos()));
+                std::fs::write(&tmp_in, &material)?;
+                let status = std::process::Command::new("openssl")
+                    .args(["pkeyutl", "-sign", "-inkey", priv_key, "-rawin", "-in"])
+                    .arg(&tmp_in)
+                    .arg("-out")
+                    .arg(&tmp_sig)
+                    .status()?;
+                let _ = std::fs::remove_file(&tmp_in);
+                if !status.success() {
+                    let _ = std::fs::remove_file(&tmp_sig);
+                    return Err("openssl Ed25519 signing failed".into());
+                }
+                let sig_bytes = std::fs::read(&tmp_sig)?;
+                let _ = std::fs::remove_file(&tmp_sig);
+                println!("ed25519:{}", agentic_core_log::hex(&sig_bytes));
+            } else {
+                let signature =
+                    agentic_plugin_host::signature::compute_signature(&dir, &manifest_text)?;
+                println!("{signature}");
+            }
+        }
+        "verify" => {
+            let Some(dir) = args.get(2) else {
+                return Err("usage: agentd plugin verify <dir> --key <ed25519-pubkey.pem>".into());
+            };
+            let Some(key) = flag_value(args, "--key") else {
+                return Err("usage: agentd plugin verify <dir> --key <ed25519-pubkey.pem>".into());
+            };
+            let dir = PathBuf::from(dir);
+            let manifest_text = std::fs::read_to_string(dir.join("plugin.toml"))?;
+            let manifest = agentic_plugin_host::parse_manifest(&manifest_text)?;
+            let verifier = Ed25519Verifier::from_key_file(Path::new(key))?;
+            let status = verifier.verify(&dir, &manifest_text, &manifest.update.signature);
+            println!(
+                "{} {} signature: {status}",
+                manifest.info.id, manifest.info.version
+            );
+            if !status.is_verified() {
+                std::process::exit(2);
+            }
+        }
+        "run" => {
+            let id = require_plugin_id(args, command)?;
+            authorize_plugin(
+                engine,
+                global,
+                ActionClass::PluginManage,
+                &format!("system/plugins/{id}"),
+            )?;
+            let max_attempts = flag_value(args, "--max-restarts")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(3);
+            let timeout_secs = flag_value(args, "--timeout-secs")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10);
+            let extra_args: Vec<String> = args
+                .iter()
+                .position(|a| a == "--")
+                .map(|pos| args[pos + 1..].to_vec())
+                .unwrap_or_default();
+
+            let sup = Supervisor::new(SupervisionPolicy {
+                max_attempts,
+                timeout_secs,
+                ..SupervisionPolicy::default()
+            });
+            let outcome = sup.run_plugin(&mut host, id, &extra_args)?;
+            let enforced = outcome
+                .attempts
+                .last()
+                .map(|a| a.enforced.join(" + "))
+                .unwrap_or_default();
+            println!(
+                "plugin {} {} (profile={}, attempts={})",
+                outcome.plugin_id,
+                outcome.version,
+                outcome.profile.as_str(),
+                outcome.attempts.len()
+            );
+            if !enforced.is_empty() {
+                println!("  enforced: {enforced}");
+            }
+            if let Some(last) = outcome.attempts.last() {
+                if !last.stdout.trim().is_empty() {
+                    print!("{}", last.stdout);
+                }
+                if !last.stderr.trim().is_empty() {
+                    eprint!("{}", last.stderr);
+                }
+            }
+            if outcome.succeeded {
+                record_plugin(
+                    engine,
+                    global,
+                    "run",
+                    id,
+                    format!(
+                        "Ran plugin {id} {} inside {} sandbox.",
+                        outcome.version,
+                        outcome.profile.as_str()
+                    ),
+                    Status::Committed,
+                    outcome.profile.into(),
+                );
+            } else {
+                let reason = outcome
+                    .quarantine_reason
+                    .clone()
+                    .unwrap_or_else(|| "plugin execution failed".into());
+                println!("  quarantined: {reason}");
+                record_plugin(
+                    engine,
+                    global,
+                    "quarantine",
+                    id,
+                    format!("Auto-quarantined plugin {id}: {reason}"),
+                    Status::Failed,
+                    outcome.profile.into(),
+                );
+                std::process::exit(2);
+            }
+        }
+        "validate" => {
+            let id = require_plugin_id(args, command)?;
+            let (kind, payload) = if let Some(cfg) = flag_value(args, "--config") {
+                (ValidationKind::Config, cfg.to_string())
+            } else if let Some(ui_path) = flag_value(args, "--ui") {
+                (ValidationKind::Ui, std::fs::read_to_string(ui_path)?)
+            } else {
+                let cfg = host.config(id)?;
+                let json = Json::Object(cfg).render();
+                (ValidationKind::Config, json)
+            };
+            let report = run_plugin_validator(&host, id, kind, &payload)?;
+            println!(
+                "validate {} ({}): {}",
+                report.plugin_id,
+                report.kind.as_str(),
+                if report.valid { "valid" } else { "invalid" }
+            );
+            if !report.enforced.is_empty() {
+                println!("  enforced: {}", report.enforced.join(" + "));
+            }
+            for issue in &report.issues {
+                println!("  issue: {issue}");
+            }
+            if !report.valid {
+                std::process::exit(2);
+            }
+        }
+        "quarantine" => {
+            let id = require_plugin_id(args, command)?;
+            authorize_plugin(
+                engine,
+                global,
+                ActionClass::PluginManage,
+                &format!("system/plugins/{id}"),
+            )?;
+            let reason = args
+                .get(3..)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.join(" "))
+                .unwrap_or_else(|| "quarantined by operator".into());
+            host.quarantine(id, &reason)?;
+            println!("quarantined {id}: {reason}");
+            record_plugin(
+                engine,
+                global,
+                "quarantine",
+                id,
+                format!("Quarantined plugin {id}: {reason}"),
+                Status::Committed,
+                SandboxClass::SystemWrite,
+            );
+        }
+        "unquarantine" => {
+            let id = require_plugin_id(args, command)?;
+            authorize_plugin(
+                engine,
+                global,
+                ActionClass::PluginManage,
+                &format!("system/plugins/{id}"),
+            )?;
+            host.unquarantine(id)?;
+            println!("unquarantined {id} (state: stopped)");
+            record_plugin(
+                engine,
+                global,
+                "unquarantine",
+                id,
+                format!("Unquarantined plugin {id}."),
+                Status::Committed,
+                SandboxClass::SystemWrite,
+            );
         }
         other => return Err(format!("unknown plugin command '{other}'").into()),
     }
@@ -381,13 +590,16 @@ pub(crate) fn print_plugin_usage() {
     println!("agentd plugin <command>");
     println!();
     println!("  list");
-    println!("  install <dir> [--allow-unverified]");
-    println!("  update <dir> [--allow-unverified]");
+    println!("  install <dir> [--key <ed25519-pubkey.pem>] [--allow-unverified]");
+    println!("  update <dir> [--key <ed25519-pubkey.pem>] [--allow-unverified]");
+    println!("  verify <dir> --key <ed25519-pubkey.pem>");
+    println!("  run <id> [--max-restarts N] [--timeout-secs N] [-- <args...>]");
+    println!("  validate <id> [--config <json> | --ui <path>]");
+    println!("  quarantine <id> [reason] | unquarantine <id>");
     println!("  remove <id>");
     println!("  load|unload|start|stop <id>");
-    println!("  swap <id> <version>");
-    println!("  rollback <id>");
+    println!("  swap <id> <version> | rollback <id>");
     println!("  config <id> [key=value ...]");
     println!("  spec <id>");
-    println!("  sign <dir>");
+    println!("  sign <dir> [--key <ed25519-privkey.pem>]");
 }

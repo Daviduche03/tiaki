@@ -339,7 +339,7 @@ pub(crate) fn print_usage() {
     println!("  agentd state                      show config state");
     println!("  agentd grants | grant | revoke    capability grants (who may do what)");
     println!("  agentd ui <command> ...           desktop.json tree (get, render, serve, set, edit, reset, demo, keymap)");
-    println!("  agentd plugin <command> ...       plugins (list, install, update, remove, ...) — not executed yet");
+    println!("  agentd plugin <command> ...       sandboxed plugins (install, run, validate, verify, quarantine)");
     println!("  agentd inference <command> ...    simulated inference broker (models, load, ask, bench, ...)");
     println!("  agentd generation <command> ...   same as `update`, low-level");
     println!("  agentd session <command> ...      reboot snapshot of open windows (capture, show, restore, clear)");

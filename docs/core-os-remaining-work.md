@@ -137,24 +137,28 @@ Implemented in `ui/compositor`, `control/agentd`, and `ui/shell`:
   hardware + `wtype`/`ydotool` inside a running Sway/Wayland session. See
   [ADR 0008](adr/0008-trusted-input-approval.md).
 
-## 4. Real Plugin Execution & Supervision
+## 4. Real Plugin Execution & Supervision *(implemented)*
 
-[`control/plugin-host/`](../control/plugin-host/src/host.rs) stages versions,
-validates manifests/schemas/migrations, and tracks lifecycle states — but
-never actually runs plugin code.
+Implemented in `control/plugin-host` and `control/agentd`:
 
-- **Sandboxed execution & supervision:** Spawn plugin processes through the
-  sandbox provisioner (item 2) with crash containment, restart backoff, and
-  quarantine.
-- **Ed25519 signature verification:** Production design signs with Ed25519;
-  currently only `sha256:` content digests are implemented
-  ([`control/plugin-host/src/signature.rs`](../control/plugin-host/src/signature.rs)).
-- **Plugin-supplied validators:** Loading custom config/UI validators through
-  the plugin ABI.
-
-**Done when:** an installed plugin runs isolated, crashes don't take down the
-desktop, and a plugin with a bad signature or a crashing loop is quarantined
-automatically. See [plugin manifest spec](specs/plugin-manifest.md).
+- **Ed25519 signature verification (`control/plugin-host/src/signature.rs`):**
+  - Added `Ed25519Verifier` reusing the pure-Rust RFC 8032 verifier from
+    `agentic-core-boot` over `canonical_material` (stripped `plugin.toml` +
+    sorted relative file hashes).
+  - Wired into `agentd plugin sign <dir> --key <priv.pem>`, `agentd plugin verify <dir> --key <pub.pem>`, and `agentd plugin install|update <dir> --key <pub.pem>`.
+- **Sandboxed execution, crash containment & auto-quarantine (`control/plugin-host/src/supervisor.rs`, `host.rs`):**
+  - Added persistent `PluginState::Quarantined(reason)` plus `quarantine`/`unquarantine`.
+  - `Supervisor::run_plugin` executes plugins inside `agentic_sandbox::exec_isolated`
+    (`user-ns + net-ns + seccomp-bpf` + rlimits) using each plugin's manifest
+    `SandboxSpec`, retries crashes with exponential backoff, and automatically
+    quarantines crash-looping plugins so they cannot take down the host.
+  - Wired into `agentd plugin run <id> [--max-restarts N] [--timeout-secs N] [-- <args...>]` and `agentd plugin quarantine|unquarantine <id>`.
+- **Sandboxed plugin-supplied validators (`control/plugin-host/src/validator.rs`):**
+  - Out-of-process validator ABI (`validate <config|ui> <json>` or `<entry> --validate ...`)
+    always pinned to the read-only `inspect` kernel sandbox with no network
+    and a 5s timeout.
+  - Wired into `agentd plugin validate <id> [--config <json> | --ui <path>]`.
+  - See [plugin manifest spec](specs/plugin-manifest.md).
 
 ## 5. Real Local Inference Backend
 

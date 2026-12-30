@@ -11,6 +11,8 @@ pub mod manifest;
 pub mod migration;
 pub mod schema;
 pub mod signature;
+pub mod supervisor;
+pub mod validator;
 
 pub use agentic_json as json;
 pub use agentic_json::Json;
@@ -26,4 +28,9 @@ pub use manifest::{
 };
 pub use migration::{load_migrations, migrate, Migration, MigrationError};
 pub use schema::{parse_schema, ConfigSchema, Property, SchemaError};
-pub use signature::{DigestVerifier, PresenceVerifier, SignatureStatus, SignatureVerifier};
+pub use signature::{
+    canonical_material, compute_signature, DigestVerifier, Ed25519Verifier, PresenceVerifier,
+    SignatureStatus, SignatureVerifier,
+};
+pub use supervisor::{ExecutionOutcome, RunAttempt, SupervisionPolicy, Supervisor};
+pub use validator::{run_plugin_validator, ValidationKind, ValidationReport};
