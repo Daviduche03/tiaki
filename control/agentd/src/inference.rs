@@ -181,6 +181,7 @@ pub(crate) fn inference(
             let backend_name = backend.name().to_string();
             let mut broker = Broker::new(backend, BrokerConfig::default());
             broker.load(&spec)?;
+            let _burst = InferenceBurstGuard::acquire();
             let (output, outcome) = broker
                 .generate_one(request, now_secs())
                 .map_err(|error| error.to_string())?;
@@ -555,5 +556,74 @@ fn apply_burst_to_running() {
         Err(error) => {
             println!("  could not re-weight running processes: {error}");
         }
+    }
+}
+
+fn burst_flag_path() -> std::path::PathBuf {
+    std::env::var("TIAKI_INFERENCE_FLAG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/run/tiaki/inference-active"))
+}
+
+/// RAII guard that activates OS-level inference burst scheduling for the
+/// duration of a local inference call: writes the burst flag and rebalances
+/// running agent sandboxes down to their CPU floor, then restores them on drop.
+struct InferenceBurstGuard {
+    flag: std::path::PathBuf,
+    owned: bool,
+}
+
+impl InferenceBurstGuard {
+    fn acquire() -> Self {
+        let flag = burst_flag_path();
+        if flag.exists() {
+            // An operator already turned burst on manually; don't clear it on drop.
+            return Self { flag, owned: false };
+        }
+        if let Some(dir) = flag.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let owned = std::fs::write(&flag, "1").is_ok();
+        if owned {
+            let root = agentic_sandbox::root_from_env();
+            let _ = agentic_agents::launch::rebalance(&root);
+        }
+        Self { flag, owned }
+    }
+}
+
+impl Drop for InferenceBurstGuard {
+    fn drop(&mut self) {
+        if self.owned {
+            let _ = std::fs::remove_file(&self.flag);
+            let root = agentic_sandbox::root_from_env();
+            let _ = agentic_agents::launch::rebalance(&root);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_guard_sets_and_clears_flag_automatically() {
+        let flag = std::env::temp_dir().join(format!(
+            "tiaki-burst-guard-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&flag);
+        std::env::set_var("TIAKI_INFERENCE_FLAG", &flag);
+
+        {
+            let _guard = InferenceBurstGuard::acquire();
+            assert!(flag.exists(), "burst flag must exist while inference runs");
+        }
+        assert!(
+            !flag.exists(),
+            "burst flag must be cleared automatically when inference finishes"
+        );
+        std::env::remove_var("TIAKI_INFERENCE_FLAG");
     }
 }
