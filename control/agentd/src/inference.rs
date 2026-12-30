@@ -1,11 +1,11 @@
 //! agentd command: Inference backends, records, and benchmarks.
 use crate::ui::{apply_change, effective_principal};
-use crate::{now_nanos, now_secs, Global, Ledger};
+use crate::{flag_value, now_nanos, now_secs, Global, Ledger};
 use agentic_capability::ActionClass;
 use agentic_core_log::{Impact, Status, Summary};
 use agentic_inference::{
-    is_model_path, model_path, Broker, BrokerConfig, BrokerEvent, GenerateRequest, ModelSpec,
-    Priority, Quota, SimulatedBackend,
+    is_model_path, model_path, Broker, BrokerConfig, BrokerEvent, GenerateRequest,
+    InferenceBackend, KernRtBackend, KernRtConfig, ModelSpec, Priority, Quota, SimulatedBackend,
 };
 use agentic_transaction::{SandboxClass, StateStore};
 use std::collections::BTreeMap;
@@ -133,6 +133,10 @@ pub(crate) fn inference(
                             .map_err(|_| format!("invalid token count '{value}'"))?;
                         index += 2;
                     }
+                    "--url" => {
+                        let _ = args.get(index + 1).ok_or("--url needs a URL")?;
+                        index += 2;
+                    }
                     other => return Err(format!("unknown argument '{other}'").into()),
                 }
             }
@@ -164,16 +168,27 @@ pub(crate) fn inference(
                 max_tokens,
                 deadline: None,
             };
-            let mut broker =
-                Broker::new(Box::new(SimulatedBackend::new()), BrokerConfig::default());
+            let backend: Box<dyn InferenceBackend> =
+                if spec.backend == "kernrt" || flag_value(args, "--url").is_some() {
+                    let config = match flag_value(args, "--url") {
+                        Some(url) => KernRtConfig::from_url(url)?,
+                        None => KernRtConfig::from_env(),
+                    };
+                    Box::new(KernRtBackend::new(config))
+                } else {
+                    Box::new(SimulatedBackend::new())
+                };
+            let backend_name = backend.name().to_string();
+            let mut broker = Broker::new(backend, BrokerConfig::default());
             broker.load(&spec)?;
+            let _burst = InferenceBurstGuard::acquire();
             let (output, outcome) = broker
                 .generate_one(request, now_secs())
                 .map_err(|error| error.to_string())?;
 
             println!("{output}");
             println!(
-                "  {} tokens, {} preemption(s), {}",
+                "  {} tokens, {} preemption(s), {} (backend={backend_name})",
                 outcome.tokens,
                 outcome.preemptions,
                 outcome.status.as_str()
@@ -182,13 +197,72 @@ pub(crate) fn inference(
                 engine,
                 global,
                 format!(
-                    "{principal} generated {} tokens with {model} ({}).",
+                    "{principal} generated {} tokens with {model} via {backend_name} ({}).",
                     outcome.tokens,
                     priority.as_str()
                 ),
                 Status::Committed,
                 SandboxClass::Inspect,
             );
+        }
+        "probe" => {
+            let config = match flag_value(args, "--url") {
+                Some(url) => KernRtConfig::from_url(url)?,
+                None => KernRtConfig::from_env(),
+            };
+            let backend = KernRtBackend::new(config);
+            let probe = backend.probe();
+            println!("KernRT endpoint: {}", probe.url);
+            println!(
+                "  status: {}",
+                if probe.healthy { "online" } else { "offline" }
+            );
+            println!("  detail: {}", probe.detail);
+            if !probe.models.is_empty() {
+                println!("  models: {}", probe.models.join(", "));
+            }
+            if !probe.healthy {
+                std::process::exit(2);
+            }
+        }
+        "decide" => {
+            let Some(model) = args.get(2) else {
+                return Err(
+                    "usage: agentd inference decide <model> <question> <candidate1> [candidate2...] [--url <url>]"
+                        .into(),
+                );
+            };
+            let Some(question) = args.get(3) else {
+                return Err(
+                    "agentd inference decide needs a question and at least one candidate".into(),
+                );
+            };
+            let mut candidates = Vec::new();
+            let mut i = 4;
+            while i < args.len() {
+                if args[i] == "--url" {
+                    i += 2;
+                    continue;
+                }
+                candidates.push(args[i].clone());
+                i += 1;
+            }
+            if candidates.is_empty() {
+                return Err("agentd inference decide needs at least one candidate".into());
+            }
+            authorize_inference(
+                engine,
+                global,
+                ActionClass::InferenceGenerate,
+                &format!("model/{model}"),
+            )?;
+            let config = match flag_value(args, "--url") {
+                Some(url) => KernRtConfig::from_url(url)?,
+                None => KernRtConfig::from_env(),
+            };
+            let backend = KernRtBackend::new(config);
+            let result = backend.decide(model, question, &candidates)?;
+            println!("{}", result.render());
         }
         "bench" => inference_bench(engine, global)?,
         "burst" => {
@@ -455,12 +529,14 @@ pub(crate) fn record_inference(
 }
 
 pub(crate) fn print_inference_usage() {
-    println!("agentd inference <command>");
+    println!("agentd inference <command>   (local backend: KernRT via KERNRT_URL or --url)");
     println!();
+    println!("  probe [--url <url>]");
     println!("  models");
     println!("  load <file>");
     println!("  unload <id>");
-    println!("  ask <model> <prompt> [--priority batch|normal|interactive] [--max-tokens N]");
+    println!("  ask <model> <prompt> [--priority batch|normal|interactive] [--max-tokens N] [--url <url>]");
+    println!("  decide <model> <question> <candidate1> [candidate2...] [--url <url>]");
     println!("  bench");
     println!("  stats");
     println!("  cache");
@@ -480,5 +556,74 @@ fn apply_burst_to_running() {
         Err(error) => {
             println!("  could not re-weight running processes: {error}");
         }
+    }
+}
+
+fn burst_flag_path() -> std::path::PathBuf {
+    std::env::var("TIAKI_INFERENCE_FLAG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/run/tiaki/inference-active"))
+}
+
+/// RAII guard that activates OS-level inference burst scheduling for the
+/// duration of a local inference call: writes the burst flag and rebalances
+/// running agent sandboxes down to their CPU floor, then restores them on drop.
+struct InferenceBurstGuard {
+    flag: std::path::PathBuf,
+    owned: bool,
+}
+
+impl InferenceBurstGuard {
+    fn acquire() -> Self {
+        let flag = burst_flag_path();
+        if flag.exists() {
+            // An operator already turned burst on manually; don't clear it on drop.
+            return Self { flag, owned: false };
+        }
+        if let Some(dir) = flag.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let owned = std::fs::write(&flag, "1").is_ok();
+        if owned {
+            let root = agentic_sandbox::root_from_env();
+            let _ = agentic_agents::launch::rebalance(&root);
+        }
+        Self { flag, owned }
+    }
+}
+
+impl Drop for InferenceBurstGuard {
+    fn drop(&mut self) {
+        if self.owned {
+            let _ = std::fs::remove_file(&self.flag);
+            let root = agentic_sandbox::root_from_env();
+            let _ = agentic_agents::launch::rebalance(&root);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_guard_sets_and_clears_flag_automatically() {
+        let flag = std::env::temp_dir().join(format!(
+            "tiaki-burst-guard-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&flag);
+        std::env::set_var("TIAKI_INFERENCE_FLAG", &flag);
+
+        {
+            let _guard = InferenceBurstGuard::acquire();
+            assert!(flag.exists(), "burst flag must exist while inference runs");
+        }
+        assert!(
+            !flag.exists(),
+            "burst flag must be cleared automatically when inference finishes"
+        );
+        std::env::remove_var("TIAKI_INFERENCE_FLAG");
     }
 }

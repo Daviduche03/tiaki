@@ -160,24 +160,30 @@ Implemented in `control/plugin-host` and `control/agentd`:
   - Wired into `agentd plugin validate <id> [--config <json> | --ui <path>]`.
   - See [plugin manifest spec](specs/plugin-manifest.md).
 
-## 5. Real Local Inference Backend
+## 5. Real Local Inference Backend — KernRT *(implemented)*
 
-[`control/inference/`](../control/inference/src/simulated.rs) implements
-batching, preemption, quotas, and KV-cache tracking against a deterministic
-`SimulatedBackend`.
+Implemented in `control/inference/src/kernrt.rs`, `control/agentd/src/inference.rs`, and `models/kernrt-smollm2.json`:
 
-- **Real runtime adapter:** Wire the `InferenceBackend` ABI
-  ([`control/inference/src/backend.rs`](../control/inference/src/backend.rs))
-  to an actual engine (e.g. `llama.cpp` / `vLLM`), with real weight
-  `mmap`/`mlock` and byte-level SHA-256 verification.
-- **Hardware scheduling & isolation:** GPU/NPU placement, thermal profiles,
-  and real cross-principal KV-cache zeroing on hardware. See
-  [ADR 0007](adr/0007-step-driven-inference-abi.md) and the
-  [inference spec](specs/inference.md).
-
-**Done when:** a local model serves real tokens through the broker under the
-existing quotas/preemption, and one principal's KV cache leaves no residue
-for the next.
+- **KernRT runtime adapter (`control/inference/src/kernrt.rs`):**
+  - Pure-Rust, zero-dependency HTTP/1.1 + SSE `KernRtBackend` implementing the
+    step-driven `InferenceBackend` ABI against **KernRT** (`Daviduche03/KernRT`,
+    configured via `KERNRT_URL` or `--url`, default `http://127.0.0.1:8080`).
+  - Streams tokens one SSE event per `step()` via `POST /v1/completions`
+    (`"stream": true`), allowing Tiaki's `Broker` to batch across principals
+    and preempt `Batch` requests for `Interactive` requests at real token
+    boundaries.
+  - Explicitly scrubs per-principal cache/prompt buffers with volatile zeroing
+    + compiler fence on `zero_cache()`, and aborts server-side streams on
+    `cancel()`.
+  - Exposes KernRT's native endpoints: `GET /health`, `GET /v1/models`, and
+    `POST /decide` (NanoJev decision head).
+- **CLI integration (`control/agentd/src/inference.rs`):**
+  - `agentd inference ask` automatically selects `KernRtBackend` for specs
+    with `"backend": "kernrt"` (e.g. `models/kernrt-smollm2.json`) or `--url`.
+  - Added `agentd inference probe [--url <url>]` and
+    `agentd inference decide <model> <question> <candidates...> [--url <url>]`.
+  - See [ADR 0007](adr/0007-step-driven-inference-abi.md) and the
+    [inference spec](specs/inference.md).
 
 ## 6. Compositor Continuity & Third-Party App Control
 

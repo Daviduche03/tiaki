@@ -8,6 +8,7 @@
 pub mod backend;
 pub mod broker;
 pub mod cache;
+pub mod kernrt;
 pub mod model;
 pub mod quota;
 pub mod scheduler;
@@ -22,6 +23,7 @@ pub use broker::{
     Broker, BrokerConfig, BrokerError, BrokerEvent, BrokerStats, OutcomeStatus, RequestOutcome,
 };
 pub use cache::{CacheEntry, CacheTable};
+pub use kernrt::{KernRtBackend, KernRtConfig, KernRtProbe, DEFAULT_KERNRT_URL};
 pub use model::{is_model_path, model_path, ModelError, ModelSpec};
 pub use quota::{Quota, QuotaError, UsageBook};
 pub use scheduler::{QueuedRequest, RequestId, ResumeState, Scheduler};
